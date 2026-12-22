@@ -2,6 +2,11 @@
 name: horizon-settings
 on:
   workflow_dispatch:
+    inputs:
+      crates:
+        description: Which crates, as a JSON list
+        type: choice
+        options: ['["horizon-mod-api-gen"]', '["horizon-mod-package"]', '["horizon-mod-api-gen", "horizon-mod-package"]']
 permissions:
   contents: read
 concurrency:
@@ -22,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [horizon-mod-api-gen, horizon-mod-package]
+        crate: ${{ fromJSON(inputs.crates) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +42,8 @@ jobs:
       - name: What the test build compiles twice
         if: matrix.crate == 'horizon-mod-api-gen'
         working-directory: project
+        env:
+          RUSTC_BOOTSTRAP: "1"
         run: |
           cargo test --locked --workspace --lib --bins --tests --no-run --unit-graph -Z unstable-options > "$RUNNER_TEMP/units.json"
           python3 ../tools/twice_built.py < "$RUNNER_TEMP/units.json" | tee -a "$GITHUB_STEP_SUMMARY"
