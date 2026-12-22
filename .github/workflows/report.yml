@@ -4,7 +4,7 @@ name: report
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: [bench, horizon, horizon-stage, cache-manager, horizon-clippy, horizon-python]
+    workflows: [bench, horizon, horizon-stage, cache-manager, horizon-clippy, horizon-python, horizon-settings]
     types: [completed]
 
 permissions:

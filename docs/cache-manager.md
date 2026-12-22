@@ -1,9 +1,8 @@
 # Cache manager
 
-Status: the proof with a real Cargo passed on Rust 1.99.1 (Ubuntu and Windows,
-[run 50979186043](https://github.com/kwent-theking/rust-build-bench/actions/runs/50979186043)). The same run failed on
-1.100.1, where Cargo's new build folder layout is the default: `record` refused and nothing was deleted. Support for that
-layout was written afterwards and is **tested only with fake folders** until the workflow runs again.
+Status: the proof with a real Cargo passed on Rust 1.99.1 and 1.100.1, on Ubuntu and Windows
+([run 50980914647](https://github.com/kwent-theking/rust-build-bench/actions/runs/50980914647)). Cargo 1.100 has a new build
+folder layout; both layouts are read.
 
 Goal: when a library gets a new version, only that library and what depends on it are compiled again, and the files of
 the old version are deleted. The cache stays under a size limit without anyone cleaning it by hand.
@@ -90,6 +89,6 @@ which builds a small workspace, updates one dependency and checks that only it a
 clean during a build deletes nothing, that the old version's files are gone afterwards, that the next build compiles
 nothing and that the tests give the same results as from an empty folder.
 
-**Unproven until it has run again:** the new layout with a real Cargo 1.100, and the changed code on 1.99. Not covered by it at all: that a clean killed halfway leaves a folder that still
+**Not covered:** that a clean killed halfway leaves a folder that still
 builds correctly (only tested with fake folders), macOS, other targets, release profiles, and the folder
 size and Actions restore and save times with and without cleaning, which are still to be measured.
