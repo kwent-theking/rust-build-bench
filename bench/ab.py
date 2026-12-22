@@ -26,6 +26,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 SCHEMA = 1
 SIDES = ("A", "B")
+RAM_SAMPLE_SECONDS = 0.1
 
 
 def order(runs: int) -> list[tuple[int, str]]:
@@ -84,6 +86,33 @@ def free_ram_mb() -> int | None:
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) >> 10
     return None
+
+
+class RamPeak:
+    """The most memory the machine used above where it stood on entry, in MB; None where that cannot be read.
+
+    It counts the whole machine, so every compiler and linker running at once is in it, and so is anything else."""
+
+    def __enter__(self) -> "RamPeak":
+        self.before = self.least = free_ram_mb()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        if self.before is not None:
+            self.thread.start()
+        return self
+
+    def watch(self) -> None:
+        while not self.done.wait(RAM_SAMPLE_SECONDS):
+            self.least = min(self.least, free_ram_mb())
+
+    def __exit__(self, *_: object) -> None:
+        self.done.set()
+        if self.before is not None:
+            self.thread.join()
+
+    @property
+    def used_mb(self) -> int | None:
+        return None if self.before is None else self.before - self.least
 
 
 def machine() -> dict[str, Any]:
@@ -151,9 +180,10 @@ def main() -> int:
             if run(command, env, cwd, log)[1]:
                 raise SystemExit(f"{plan['id']}: preparing a run failed, see {log}")
         ram, started = free_ram_mb(), dt.datetime.now(dt.timezone.utc)
-        seconds, status = run(fill(plan["sides"][side]["run"], known), env, cwd, log)
+        with RamPeak() as peak:
+            seconds, status = run(fill(plan["sides"][side]["run"], known), env, cwd, log)
         row = {"side": side, "started": started.isoformat(timespec="seconds"), "seconds": round(seconds, 3),
-               "status": status, "free_ram_mb": ram}
+               "status": status, "free_ram_mb": ram, "ram_mb": peak.used_mb}
         if plan.get("same") and not status:
             digest, files, size = fingerprint(fill(plan["same"], known), plan.get("same_ignore", []))
             row |= {"output": digest, "output_files": files, "output_bytes": size}
@@ -169,7 +199,7 @@ def main() -> int:
         with (args.results / f"{plan['id']}.jsonl").open("a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(row) + "\n")
         print(f"{position + 1}/{2 * args.runs} {side} {row['seconds']:8.2f} s  status {row['status']}"
-              f"  free RAM {row['free_ram_mb']} MB  {row.get('output', '')[:12]}", flush=True)
+              f"  peak RAM {row['ram_mb']} MB  {row.get('output', '')[:12]}", flush=True)
     outputs = {row.get("output") for row in rows}
     failed = [row for row in rows if row["status"]]
     print(f"{len(failed)} failed; outputs {'identical on every run' if len(outputs) == 1 else f'{len(outputs)} different'}")

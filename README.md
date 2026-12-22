@@ -56,7 +56,9 @@ test result, check the passed count and exit code: tests that fail the same way 
 ## How a change is judged
 
 For each state, the tool divides A's median time by B's and computes a 95 % bootstrap range. A change is kept only if,
-in at least one state, the low end of the range is above 1.02, and in no state the high end is below 0.98. A failed
+in at least one state, the low end of the range is above 1.02, and in no state the high end is below 0.98. A change that is no faster is also kept when its peak memory is
+clearly at least 1.10 times lower and it costs no measurable time. Peak memory is what the whole machine used above its
+level before the build, sampled ten times a second; on macOS it is not measured. A failed
 build, or too few runs, means it is dropped. At the end everything kept is compared with the untouched project, and the
 tests run both ways and must give the same results.
 
@@ -66,3 +68,4 @@ tests run both ways and must give the same results.
 - Free runners are not the same machines as paid or self-hosted ones. A result may not carry over.
 - Only the listed commands are measured, not a whole CI pipeline.
 - A 5x speed-up is a goal for Horizon, not a promise. Nothing here claims any result.
+- Planned next: [a cache manager](docs/cache-manager.md) that deletes files the current `Cargo.lock` no longer needs.

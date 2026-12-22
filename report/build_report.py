@@ -130,6 +130,8 @@ def read_experiments(folder: Path, verdicts: dict[str, Any]) -> list[dict[str, A
         good = {side: [row["seconds"] for row in measured if row["side"] == side and not row["status"]] for side in "AB"}
         if not good["A"] or not good["B"]:
             continue
+        ram = {side: [row["ram_mb"] for row in measured if row["side"] == side and not row["status"] and row.get("ram_mb")]
+               for side in "AB"}
         outputs = {row["output"] for row in measured if row.get("output")}
         verdict = verdicts.get(f"{project}/{name}", {})
         entries.append({
@@ -137,6 +139,7 @@ def read_experiments(folder: Path, verdicts: dict[str, Any]) -> list[dict[str, A
             "change": measured[-1]["change"], "covers": measured[-1].get("covers", []),
             "same": None if not outputs else len(outputs) == 1, "commit": measured[-1]["commit"][:8],
             "machine": measured[-1]["machine"], "failed": sum(1 for row in measured if row["status"]),
+            "ram": speedup(ram["A"], ram["B"]) if ram["A"] and ram["B"] else None,
             "kept": verdict.get("kept"), "why": verdict.get("why", ""), **speedup(good["A"], good["B"]),
             "rows": [[row["side"], row["block"], row["position"], row["seconds"],
                       round(dt.datetime.fromisoformat(row["started"]).timestamp()), row["status"],

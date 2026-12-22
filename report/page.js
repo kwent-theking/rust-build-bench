@@ -128,11 +128,12 @@ function drawGains() {
   }
   for (const test of DATA.experiments) {
     const kept = test.kept === true ? ["kept", "✓ kept"] : test.kept === false ? ["dropped", "✕ dropped"] : ["", "not decided"];
+    const ram = test.ram ? `Peak memory ${(test.ram.a / 1024).toFixed(1)} → ${(test.ram.b / 1024).toFixed(1)} GB. ` : "";
     const same = test.same === null ? "outputs not compared" : test.same ? "same output" : "OUTPUT DIFFERS";
     host.append(h("button", { type: "button", class: "gain", onclick: () => { change({ ...noFilters(), data: "ab", test: test.id, repo: test.project, view: "pairs" }); byId("explore-title").scrollIntoView(); } },
       h("span", { class: "times" }, `${test.times.toFixed(test.times < 10 ? 2 : 0)}×`),
       h("span", { class: "what" }, testName(test), h("small", {}, `${test.project}: ${duration(test.a)} → ${duration(test.b)}. ${test.change}`),
-        h("small", {}, `95% range ${test.low.toFixed(2)}× to ${test.high.toFixed(2)}×, ${test.rows.length} runs, ${same}${test.failed ? `, ${test.failed} failed` : ""}. ${test.why}`)),
+        h("small", {}, `95% range ${test.low.toFixed(2)}× to ${test.high.toFixed(2)}×, ${test.rows.length} runs, ${same}${test.failed ? `, ${test.failed} failed` : ""}. ${ram}${test.why}`)),
       h("span", { class: `verdict ${kept[0]}` }, kept[1])));
   }
 }

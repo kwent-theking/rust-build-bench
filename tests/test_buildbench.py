@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,26 @@ class Parts(Folder):
         self.assertIs(buildbench.judge([gain, loss])[0], False)
         self.assertIs(buildbench.judge([loss, None])[0], False)
         self.assertIs(buildbench.judge([gain, None])[0], None)
+
+    def test_judge_names_each_state_and_counts_memory(self) -> None:
+        def result(state: str, low: float, high: float, ram_low: float) -> dict[str, Any]:
+            return {"state": state, "times": (low + high) / 2, "low": low, "high": high, "ram": {"low": ram_low}}
+
+        self.assertEqual(buildbench.judge([result("cold", 1.1, 1.2, 1.0), result("warm", .9, 1.2, 1.0)]),
+                         (True, "Clearly faster: cold. No proven gain: warm."))
+        self.assertEqual(buildbench.judge([result("cold", .99, 1.01, 1.3)]), (True, "Clearly less memory: cold."))
+        self.assertIs(buildbench.judge([result("cold", .9, 1.01, 1.3)])[0], False)
+        self.assertIs(buildbench.judge([result("cold", .7, .9, 2.0)])[0], False)
+
+    def test_memory_peak_is_the_lowest_free_memory_seen(self) -> None:
+        seen = iter([1000, 400])
+        with mock.patch.object(ab, "free_ram_mb", lambda: next(seen, 700)), mock.patch.object(ab, "RAM_SAMPLE_SECONDS", .001):
+            with ab.RamPeak() as peak:
+                time.sleep(.1)
+        self.assertEqual(peak.used_mb, 600)
+        with mock.patch.object(ab, "free_ram_mb", lambda: None), ab.RamPeak() as peak:
+            pass
+        self.assertIsNone(peak.used_mb)
 
     def test_flags_add_to_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"RUSTFLAGS": "-Dwarnings"}):

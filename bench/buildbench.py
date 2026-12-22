@@ -4,12 +4,12 @@
     python buildbench.py PROJECT_FOLDER --command "test --locked --no-run" --states cold,warm --runs 5
 
 It tries known speed-ups one at a time, the simple ones first. For each, A is the project with what was kept so far and
-B is A with one more change. Both build in turn on this machine (A B, B A, ...). A change stays only when the measured
-gain is clear in one state and it slows down none. At the end everything kept runs against the untouched project, and
+B is A with one more change. Both build in turn on this machine (A B, B A, ...). A change stays only when it is clearly
+faster, or clearly needs less memory, in one state and slows down none. At the end everything kept runs against the untouched project, and
 the project's tests run both ways and must give the same results. Results of an earlier run under the same name are
 set aside as *.old.
 
-To save time, a change that is no faster after three pairs of runs is not measured further in that state, and one that
+To save time, a change that is no faster and no lighter after three pairs of runs is not measured further in that state, and one that
 is clearly slower in a state is not tried in the others. Neither happens to the final comparison of everything kept, and
 no change is kept on fewer than --runs runs. A warm comparison starts from a build from nothing; when a side's last cold
 run was exactly that, with the same settings, it is not built again.
@@ -42,6 +42,8 @@ from build_report import speedup  # noqa: E402
 
 CLEAR_GAIN = 1.02  # the low end of the 95 % range must be above this for a change to stay
 CLEAR_LOSS = 0.98
+CLEAR_RAM_GAIN = 1.10
+LEAST_RAM_MB = 500  # below this the machine's own ups and downs decide
 EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
@@ -75,6 +77,10 @@ CHANGES = (
            ("linux", "darwin"), config=('profile.dev.split-debuginfo="unpacked"',), alters_output=True),
     Change("line-tables", "Only line numbers as debug information", "Less to write and link; backtraces still work.",
            config=('profile.dev.debug="line-tables-only"',), alters_output=True),
+    Change("plain-dependencies", "No debug information for dependencies", "Your own crates keep theirs.",
+           config=('profile.dev.package."*".debug=false',), alters_output=True),
+    Change("fewer-codegen-units", "16 code units per crate instead of 256", "Fewer, larger pieces to compile and link.",
+           config=("profile.dev.codegen-units=16",), alters_output=True),
 )
 
 
@@ -165,7 +171,7 @@ class Bench:
                 measured: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Measure both sides in turn, going on from the runs already `measured`.
 
-        With `early`, stop when B is no faster. None when the time is up before the runs that a verdict needs."""
+        With `early`, stop when B is no faster and needs no less memory. None when the time is up before the runs that a verdict needs."""
         if time.monotonic() >= self.ends:
             print(f"  {state}: out of time", flush=True)
             return None
@@ -195,13 +201,14 @@ class Bench:
                 ab.empty(self.args.work / side)
             ram, started = ab.free_ram_mb(), dt.datetime.now(dt.timezone.utc)
             self.spent["preparing"] += time.perf_counter() - began
-            taken, status = self.build(side, sides[side], self.args.command)
+            with ab.RamPeak() as peak:
+                taken, status = self.build(side, sides[side], self.args.command)
             self.spent["measuring"] += taken
             row = {"schema": ab.SCHEMA, "project": self.args.name, "experiment": name, "title": title,
                    "part": self.args.command, "change": change, "covers": [], "state": state, "batch": self.batch,
                    "commit": ab.commit(self.project), "machine": ab.machine(), "link": os.environ.get("AB_LINK", ""),
                    "block": block, "position": position, "side": side, "started": started.isoformat(timespec="seconds"),
-                   "seconds": round(taken, 3), "status": status, "free_ram_mb": ram}
+                   "seconds": round(taken, 3), "status": status, "free_ram_mb": ram, "ram_mb": peak.used_mb}
             with self.file.open("a", encoding="utf-8", newline="\n") as file:
                 file.write(json.dumps(row) + "\n")
             if status:
@@ -212,11 +219,11 @@ class Bench:
         times = seconds_of(rows)
         if len(times["A"]) < 3:
             return None
-        result = speedup(times["A"], times["B"])
+        result = {**speedup(times["A"], times["B"]), "state": state, "ram": compare_ram(rows)}
         if not stopped and len(rows) < 2 * self.args.runs and not slower(result):
             return None
         print(f"  {state}: {result['a']:.1f} s -> {result['b']:.1f} s, {result['times']:.2f}x "
-              f"({result['low']:.2f} to {result['high']:.2f}){', stopped early' if stopped else ''}", flush=True)
+              f"({result['low']:.2f} to {result['high']:.2f}){ram_text(result['ram'])}{', stopped early' if stopped else ''}", flush=True)
         return {**result, "rows": rows, "stopped": stopped}
 
     def measure(self, name: str, title: str, change: str, states: list[str], sides: dict[str, list[Change]],
@@ -274,7 +281,26 @@ def seconds_of(rows: list[dict[str, Any]]) -> dict[str, list[float]]:
 
 def no_faster(rows: list[dict[str, Any]]) -> bool:
     times = seconds_of(rows)
-    return statistics.median(times["B"]) >= statistics.median(times["A"])
+    ram = compare_ram(rows)
+    return statistics.median(times["B"]) >= statistics.median(times["A"]) and not (ram and ram["times"] > 1)
+
+
+def compare_ram(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """How many times less memory B needs, or None when that says nothing."""
+    used = {side: [row["ram_mb"] for row in rows if row["side"] == side and row["ram_mb"]] for side in ab.SIDES}
+    if not all(used.values()) or statistics.median(used["A"]) < LEAST_RAM_MB:
+        return None
+    return speedup(used["A"], used["B"])
+
+
+def ram_text(ram: dict[str, Any] | None) -> str:
+    return f", peak memory {ram['a']:.0f} -> {ram['b']:.0f} MB" if ram else ""
+
+
+def lighter(result: dict[str, Any]) -> bool:
+    """Clearly less memory at no measurable cost in time."""
+    ram = result.get("ram")
+    return bool(ram) and ram["low"] > CLEAR_RAM_GAIN and result["times"] >= CLEAR_LOSS
 
 
 def slower(result: dict[str, Any] | None) -> bool:
@@ -288,9 +314,15 @@ def judge(results: list[dict[str, Any] | None]) -> tuple[bool | None, str]:
         return False, "It makes one of the builds slower."
     if len(measured) < len(results):
         return None, "Not measured: there was not enough time."
-    if any(result["low"] > CLEAR_GAIN for result in measured):
-        return True, "The gain is clear."
-    return False, "No clear gain."
+    found: dict[str, list[str]] = {"Clearly faster": [], "Clearly less memory": [], "No proven gain": []}
+    for result in measured:
+        gains = [word for word, clear in (("Clearly faster", result["low"] > CLEAR_GAIN),
+                                          ("Clearly less memory", lighter(result))) if clear]
+        for word in gains or ["No proven gain"]:
+            found[word].append(result.get("state", ""))
+    if len(found["No proven gain"]) == len(measured):
+        return False, "No clear gain."
+    return True, " ".join(f"{word}: {', '.join(states)}." for word, states in found.items() if states)
 
 
 def main() -> int:

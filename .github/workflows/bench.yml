@@ -26,12 +26,16 @@ on:
         description: Measured runs per side, 3 to 20 (empty = the one in projects.json)
         type: string
         default: ""
+      less_debug:
+        description: Also try changes that alter the build (less debug information, fewer code units)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: bench-${{ inputs.project }}
+  group: bench-${{ inputs.project }}-${{ inputs.less_debug }}
   cancel-in-progress: false
 
 jobs:
@@ -110,7 +114,8 @@ jobs:
       - name: Measure
         timeout-minutes: 330
         env:
-          NAME: ${{ matrix.name }}-${{ matrix.os }}
+          NAME: ${{ matrix.name }}-${{ matrix.os }}${{ inputs.less_debug && '-light' || '' }}
+          EXTRA: ${{ inputs.less_debug && '--allow-output-changes' || '' }}
           BUILD: ${{ matrix.build }}
           TESTS: ${{ matrix.test }}
           TOUCH: ${{ matrix.touch }}
@@ -127,11 +132,11 @@ jobs:
           python=$(command -v python || command -v python3)
           "$python" bench/buildbench.py project --name "$NAME" --command "$BUILD" --tests "$TESTS" \
             --touch "project/$TOUCH" --states "$STATES" --only "$ONLY" --runs "$RUNS" --minutes "$MINUTES" \
-            --results results --work "$RUNNER_TEMP/work" 2>&1 | tee "results/$NAME.summary.txt"
+            --results results --work "$RUNNER_TEMP/work" $EXTRA 2>&1 | tee "results/$NAME.summary.txt"
       - name: Write the job summary
         if: always()
         env:
-          NAME: ${{ matrix.name }}-${{ matrix.os }}
+          NAME: ${{ matrix.name }}-${{ matrix.os }}${{ inputs.less_debug && '-light' || '' }}
         run: |
           if [ -f "results/$NAME.summary.txt" ]; then
             { echo '~~~~~~text'; cat "results/$NAME.summary.txt"; echo '~~~~~~'; } >> "$GITHUB_STEP_SUMMARY"
@@ -139,6 +144,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: bench-${{ matrix.name }}-${{ matrix.os }}
+          name: bench-${{ matrix.name }}-${{ matrix.os }}${{ inputs.less_debug && '-light' || '' }}
           path: results/
           if-no-files-found: warn
