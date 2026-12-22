@@ -1,0 +1,44 @@
+{
+  "id": "python-tests",
+  "title": "verify: Python tests",
+  "part": "verify (tree and Python tests)",
+  "change": "Faster Rust source scanner, files scanned once where possible, test modules started by measured time and the slowest one split by test class",
+  "covers": [
+    {
+      "workflow": "checks",
+      "job": "verify (tree and Python tests)",
+      "step": "Test offline research tooling"
+    }
+  ],
+  "cwd": "{here}/../ab-python/{side}",
+  "env": {
+    "CARGO_TARGET_DIR": "target"
+  },
+  "states": {
+    "cold": {
+      "before": [
+        [
+          "{python}",
+          "-c",
+          "import shutil; shutil.rmtree('target', ignore_errors=True)"
+        ]
+      ]
+    }
+  },
+  "sides": {
+    "A": {
+      "run": [
+        "{python}",
+        "tools/ci/unittest_parallel.py"
+      ]
+    },
+    "B": {
+      "run": [
+        "{python}",
+        "tools/ci/unittest_parallel.py"
+      ]
+    }
+  },
+  "same": [],
+  "same_why": "The step writes no files and its log holds timings and a completion order that differ between runs. Compare the 'Ran N tests in M modules' line of the two sides in results/python-tests.log: B has the tests of A plus the ones the branch adds, and no FAILED line."
+}

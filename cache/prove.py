@@ -160,7 +160,8 @@ def main() -> None:
     check(work.paths() == before, "a dry run changes nothing")
     said = work.keeper("clean", "--apply", "--grace-days", "0")
     check(f"delete: itoa {OLD} (replaced by {NEW}" in said, "the old version is named")
-    check(not work.paths(old), "no file of the old units is left")
+    left = sorted(work.paths(old))
+    check(not left, f"no file of the old units is left: {left[:20]}")
     check(bool(new) and new <= work.hashes(), "the new units are all there")
 
     fresh = work.compile()

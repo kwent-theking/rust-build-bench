@@ -178,6 +178,16 @@ class Record(Folder):
         self.clean("--apply", "--grace-days", "0")
         self.assertTrue(program.exists())
 
+    def test_a_program_without_a_hash_does_not_keep_its_whole_package(self) -> None:
+        """On Windows Cargo names an example `examples/demo.exe`, with no hashed twin, in the old layout."""
+        self.unit("my_app", OLD)
+        used = self.unit("my_app", NEW)
+        demo = self.write(self.target / "debug" / "examples" / "demo.exe")
+        self.record(artifact("my-app", "0.1.0", demo), artifact("my-app", "0.1.0", used))
+        self.clean("--apply", "--grace-days", "0")
+        self.assertEqual(self.left(OLD), [])
+        self.assertTrue(self.left(NEW) and demo.exists())
+
     def test_build_scripts_are_traced_through_their_folders(self) -> None:
         script = self.write(self.target / "debug" / "build" / f"paste-{SCRIPT}" / "build-script-build")
         out = self.write(self.target / "debug" / "build" / f"paste-{RUN}" / "out" / "gen.rs").parent

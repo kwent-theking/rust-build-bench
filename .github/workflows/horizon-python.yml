@@ -1,0 +1,60 @@
+# Horizon's Python tests as they are today (A) against horizon/python-tests.diff (B). Nothing is sent to Horizon.
+name: horizon-python
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: horizon-python
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  python-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: f66d00dd91300a0affb8a47c1163c0ded288d744
+          path: ab-python/A
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Prepare both sides
+        run: |
+          cp -a ab-python/A ab-python/B
+          cd ab-python/B
+          git apply --index ../../horizon/python-tests.diff
+          git -c user.name=bench -c user.email=bench@localhost commit -q -m "perf(ci): faster Python tests"
+          # As Horizon's job sets it up.
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          echo "WGPU_BACKEND=dx12" >> "$GITHUB_ENV"
+      - name: Measure
+        env:
+          AB_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AB_RUNNER: ubuntu-24.04
+          PYTHONUNBUFFERED: "1"
+        run: |
+          mkdir -p results
+          python bench/ab.py horizon/python-tests.json --repo ab-python/A --results results --work "$RUNNER_TEMP/work" --runs 4 \
+            2>&1 | tee results/horizon-python-tests.summary.txt
+      - name: Every test ran on both sides
+        if: always()
+        run: |
+          grep -hE "^Ran [0-9]+ tests in|^FAILED|^Slowest" results/*.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -hoE "^Ran [0-9]+ tests in [0-9]+ modules" results/*.log | sort | uniq -c
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-horizon-python-tests
+          path: results/

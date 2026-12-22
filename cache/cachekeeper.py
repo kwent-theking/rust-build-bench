@@ -241,7 +241,10 @@ def used_files(target: Path, messages: list[dict[str, Any]]) -> dict[str, Any]:
                 same = twins(target.joinpath(*parts), name)
                 ids = {unit for path in same for unit in unit_ids(path.relative_to(target).parts[depth:])}
                 if not same:
-                    whole.setdefault(profile, set()).update({crate_name(file), name.replace("-", "_")})
+                    kept = whole.setdefault(profile, set())
+                    kept.add(crate_name(file))
+                    if next(unit_folders(target.joinpath(*parts[:depth]), name), None):  # units named by package there
+                        kept.add(name.replace("-", "_"))
             found |= ids
             for unit in ids:
                 learned[f"{profile}/{unit}"] = {"name": name, "version": version}
