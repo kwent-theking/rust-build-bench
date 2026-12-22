@@ -1,46 +1,88 @@
-# Cache manager: design
+# Cache manager
 
-Status: planned, nothing is built yet. It comes after the speed work.
+Status: written, tested only with fake folders and canned Cargo messages. **Not yet proven with a real Cargo**: that is
+what the `cache-manager` workflow does, and it has not run.
 
 Goal: when a library gets a new version, only that library and what depends on it are compiled again, and the files of
 the old version are deleted. The cache stays under a size limit without anyone cleaning it by hand.
+
+## Use
+
+```
+python cache/cachekeeper.py record -- cargo build --release
+python cache/cachekeeper.py record -- cargo test
+python cache/cachekeeper.py clean                         # lists, deletes nothing
+python cache/cachekeeper.py clean --apply                 # unused for 7 days or more
+python cache/cachekeeper.py clean --apply --max-gb 10     # also unused units younger than that, oldest first
+```
+
+Run every command the project really uses (build, test, clippy, each profile and target) through `record`. `clean` takes
+`--target-dir` (default `CARGO_TARGET_DIR` or `./target`) and `--grace-days`. Exit code 3 means a lock was held and
+nothing was done; 1 means it refused.
 
 ## What exists already
 
 | Tool | What it does | What is missing |
 |------|--------------|-----------------|
-| Cargo | Gives each library its own file names from its version, source, features, profile, target and compiler. A new version is built beside the old one, and only it and its dependents are built. | It leaves the old version's files in `target/`. |
-| Cargo's cache cleaning | Removes unused downloads from the Cargo home folder by last use. | To check before building: whether any stable version cleans `target/` too. |
-| sccache | Keys each compile on compiler, arguments, sources and dependencies; deletes the least recently used entries over a size limit. | Does not cache programs or, by default, procedural macros; does not touch `target/`. |
-| rust-cache (GitHub) | Saves `target/` keyed on compiler, `Cargo.lock`, manifests and flags; restores an older one after a lock file change; drops unused dependencies before saving. | Drops the project's own crates by default. Only for GitHub. |
-| cargo-sweep | Deletes from `target/` by age, compiler or size, with a dry run. | Its own page says it is unmaintained. Does not go by `Cargo.lock`. |
+| Cargo | Names each build of a library by a hash of its version, source, features, profile, target, compiler and dependencies ([compilation_files.rs](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/build_runner/compilation_files.rs)). A new version is built beside the old one. | It leaves the old version's files in `target/`. |
+| Cargo's cache cleaning | Removes unused downloads from the Cargo home folder by last use. | No stable version cleans `target/`: the source lists that as future work ([gc.rs](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/workspace/gc.rs)). |
+| sccache | Keys each compile on its inputs; deletes least recently used entries over a size limit. | Does not touch `target/`. |
+| rust-cache (GitHub) | Saves and restores `target/`; drops unused dependencies before saving. | Only for GitHub; drops the project's own crates by default. |
+| cargo-sweep | Deletes from `target/` by age, compiler or size. | Says it is unmaintained. Does not go by what the build uses. |
 
-So the replacing by version is Cargo's job and works today. **The missing part is deleting what the current `Cargo.lock`
-no longer needs**, and that is all this tool will do. It will not store or restore compiled files itself: a mistake there
-would give wrong builds, while a mistake in deleting costs only one rebuild.
+So replacing by version is Cargo's job and works today. This tool only deletes. It never stores or restores compiled
+files: a mistake there gives wrong builds, a mistake in deleting costs a rebuild.
 
 ## How it decides
 
-1. Read the current set from `Cargo.lock` and `cargo metadata`: name, version, source and checksum of each library.
-2. Ask Cargo which files belong to that set: a build with `--message-format=json` lists every file it used, fresh or not.
-   Do this for each command the project really runs (build, test, clippy), and record them with compiler, target, profile
-   and flags. File names are never guessed.
-3. An entry in `target/` that no recorded command used is unneeded. It is deleted when it is older than the grace period
-   (default 7 days), so switching between two branches does not rebuild every time.
-4. If the folder is still over its limit, the entries unused for longest go first.
+A **unit** is one crate built one way. In a profile folder, the entries in `.fingerprint`, `deps`, `build` and
+`examples` that carry the same 16 hex digits belong to one unit.
+
+1. `record` runs the command with `--message-format=json-render-diagnostics` and reads which files Cargo names, fresh or
+   not. It keeps the latest record of each command (arguments, folder and flag variables), with the compiler version,
+   the `Cargo.lock` hash and, per unit, the name, version and time of last use. All of it is in
+   `target/cachekeeper.json`.
+2. Cargo does **not** name every file it uses. For binaries and the workspace's own libraries it names the copy without a
+   hash (`debug/app`) instead of `deps/app-HASH`
+   ([link_targets](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/mod.rs)). `record` finds the hashed file that is the same file (hard link) or has the same
+   bytes. If there is none, every unit of that name is kept.
+3. A few units have a hash only on their `.fingerprint` folder (the project's own programs with MSVC, its dynamic
+   libraries everywhere). Such a folder alone is always kept.
+4. A unit that no record uses is deleted after the grace period, counted from its last recorded use or newest file.
+5. Over `--max-gb`, the other unused units go too, longest unused first. A unit a record uses never goes, so the limit
+   can be missed; `clean` says so.
 
 ## Safety
 
-- Works only inside a `target/` folder that holds Cargo's own `CACHEDIR.TAG`, and never follows links out of it.
-- Takes Cargo's own build lock first. If a build is running, it does nothing.
-- Lists what it would delete by default; `--apply` deletes.
-- Deletes an entry's fingerprint first, so an interrupted clean leaves something Cargo rebuilds, never something it trusts.
-- An unknown file or an unreadable record is kept and reported.
+- Needs the `CACHEDIR.TAG` that Cargo writes. Symlinks and junctions are never followed; a unit that holds one is kept.
+- Takes Cargo's locks in every profile folder first, all of them exclusive and without waiting. Current Cargo holds
+  `.cargo-build-lock` exclusively but `.cargo-lock` only **shared** during a build, and sometimes
+  `.cargo-artifact-lock` ([layout.rs](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/layout.rs)); older Cargo holds `.cargo-lock` exclusively. The locks
+  are `flock` on Unix and `LockFileEx` on Windows, as in [flock.rs](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/util/flock.rs).
+- Does nothing without records, or if they cannot be read. A profile folder that no record built into is left alone.
+- Lists by default; `--apply` deletes. All fingerprints are deleted before any other file, so a clean that is stopped
+  leaves nothing Cargo would trust.
+- Keeps everything it does not recognise, including `incremental/` (its names are the compiler's, not unit hashes; its
+  size is reported).
 
-## Tests that must pass before it is used
+## Limits
 
-- Update one library: only it and its dependents are rebuilt, and the old files go after the grace period.
-- After cleaning, a build compiles nothing.
-- Build output and test results are the same after cleaning as from an empty folder.
-- A clean during a build deletes nothing. A clean that is killed halfway leaves a folder that still builds correctly.
-- Measured: folder size, and restore and save time in Actions, with and without cleaning.
+- A command recorded once and never again keeps its units for good. Delete `cachekeeper.json` and record again.
+- A separate `build.build-dir` is refused. Cargo's new build folder layout (unstable,
+  `-Zbuild-dir-new-layout`) is not recognised, so nothing in it is touched.
+- A build started through anything other than `record` does not count as use.
+- Cargo takes no locks on NFS, so neither does its build protect itself from a clean there. Do not use it on NFS.
+
+## Tests
+
+`python -m unittest tests/test_cache_manager.py`: fake folders, no compiler.
+
+The `cache-manager` workflow (run by hand; Ubuntu and Windows, Cargo 1.100.1) runs those and then `cache/prove.py`,
+which builds a small workspace, updates one dependency and checks that only it and its dependents were compiled, that a
+clean during a build deletes nothing, that the old version's files are gone afterwards, that the next build compiles
+nothing and that the tests give the same results as from an empty folder.
+
+**Unproven until it has run:** all of the above with a real Cargo, including which files Cargo names, the twin matching
+and the locks against a real build. Not covered by it at all: that a clean killed halfway leaves a folder that still
+builds correctly (only tested with fake folders), macOS, other targets, release profiles, and the folder
+size and Actions restore and save times with and without cleaning, which are still to be measured.

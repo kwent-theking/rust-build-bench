@@ -11,6 +11,7 @@ bench/bin/
 pages/
 project/
 .impeccable/
+.claude-flow/
 __pycache__/
 *.pyc
 *.log

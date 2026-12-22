@@ -1,0 +1,36 @@
+name: cache-manager
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    name: prove on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+      - name: Test with fake folders
+        run: |
+          python=$(command -v python || command -v python3)
+          "$python" -m unittest tests/test_cache_manager.py
+      - name: Prove with the real cargo
+        run: |
+          python=$(command -v python || command -v python3)
+          "$python" cache/prove.py "$RUNNER_TEMP/proof"
