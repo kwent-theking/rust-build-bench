@@ -62,5 +62,21 @@
     "runs": 3,
     "only": "no-incremental,optimised-macros,rust-lld",
     "minutes": 280
+  },
+  {
+    "name": "horizon-client",
+    "repo": "horizon-rust/horizon",
+    "sha": "f66d00dd91300a0affb8a47c1163c0ded288d744",
+    "level": "4 hardest",
+    "os": ["ubuntu-24.04"],
+    "rust": "1.99.1",
+    "apt": ["libasound2-dev", "libudev-dev", "pkg-config"],
+    "build": "test --locked -p horizon-client --lib --no-run",
+    "test": "test --locked -p horizon-client --lib",
+    "touch": "crates/horizon-client/src/lib.rs",
+    "states": "warm",
+    "runs": 3,
+    "only": "no-incremental,threads-as-cores,mold,half-the-jobs,fewer-codegen-units",
+    "minutes": 270
   }
 ]

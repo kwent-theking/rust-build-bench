@@ -70,9 +70,14 @@ CHANGES = (
     Change("parallel-front-end", "Parallel compiler front end",
            "One crate is checked on several cores. Needs RUSTC_BOOTSTRAP=1, as the option is not stable yet.",
            rustflags=("-Zthreads=8",), env=(("RUSTC_BOOTSTRAP", "1"),)),
+    Change("threads-as-cores", "As many compiler front end threads as cores",
+           "More threads than cores only wait for each other and use memory.",
+           rustflags=(f"-Zthreads={os.cpu_count() or 1}",), env=(("RUSTC_BOOTSTRAP", "1"),)),
     Change("mold", "The mold linker", "Links on several cores.", ("linux",),
            ("-Clinker-features=-lld", "-Clink-arg=-fuse-ld=mold"), needs="mold"),
     Change("rust-lld", "Rust's own lld linker", "Replaces Microsoft's linker.", ("win32",), ("-Clinker=rust-lld",)),
+    Change("half-the-jobs", "Half as many crates at once", "Needs less memory. Helps when memory, not the processor, is short.",
+           config=(f"build.jobs={max(1, (os.cpu_count() or 2) // 2)}",)),
     Change("unpacked-debug-info", "Leave debug information in its object files", "Skips collecting it into one file.",
            ("linux", "darwin"), config=('profile.dev.split-debuginfo="unpacked"',), alters_output=True),
     Change("line-tables", "Only line numbers as debug information", "Less to write and link; backtraces still work.",
@@ -81,6 +86,8 @@ CHANGES = (
            config=('profile.dev.package."*".debug=false',), alters_output=True),
     Change("fewer-codegen-units", "16 code units per crate instead of 256", "Fewer, larger pieces to compile and link.",
            config=("profile.dev.codegen-units=16",), alters_output=True),
+    Change("mostly-unused", "Generate code of libraries only where it is used", "Big libraries are often used in small part.",
+           rustflags=("-Zhint-mostly-unused",), env=(("RUSTC_BOOTSTRAP", "1"),), alters_output=True),
 )
 
 

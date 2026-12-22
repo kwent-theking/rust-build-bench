@@ -12,6 +12,7 @@ on:
           - ripgrep
           - nushell
           - horizon
+          - horizon-client
           - all but horizon
       os:
         description: Runner (default = the one in projects.json)
@@ -62,7 +63,7 @@ jobs:
               raise SystemExit("runs must be a whole number from 3 to 20")
           with open("projects.json", encoding="utf-8") as file:
               projects = json.load(file)
-          chosen = [p for p in projects if p["name"] == project or (project == "all but horizon" and p["name"] != "horizon")]
+          chosen = [p for p in projects if p["name"] == project or (project == "all but horizon" and not p["name"].startswith("horizon"))]
           if not chosen:
               raise SystemExit("unknown project")
           include = []
