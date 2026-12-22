@@ -4,8 +4,12 @@ set -euo pipefail
 name=$1 out=$PWD/results
 shift
 before=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
-( least=$before
+( least=$before rounds=0
   while :; do
+    if [ $((rounds++ % 150)) = 0 ]; then
+      echo "[$(date +%T)] free $(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo) MB, swap used $(free -m | awk '/^Swap/ {print $3}') MB;" \
+        "$(ps -eo rss,args --sort=-rss | awk '/--crate-name/ && !/awk|time -q/ {for (i = 2; i < NF; i++) if ($i == "--crate-name") printf "%s %d MB; ", $(i + 1), $1 / 1024}' | head -c 400)"
+    fi
     now=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
     [ "$now" -ge "$least" ] || { least=$now; echo $(((before - least) / 1024)) > "$out/$name.ram_mb"; }
     sleep 0.2
