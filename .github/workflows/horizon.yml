@@ -3,6 +3,11 @@ name: horizon
 # Horizon as it is today (A) against Horizon with the fixes in horizon/ (B). Nothing is sent to Horizon.
 on:
   workflow_dispatch:
+    inputs:
+      profile_only:
+        description: Only profile the fixed generator, without timing or tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,6 +58,7 @@ jobs:
           if cmp -s ../bench/bin/generator-A ../bench/bin/generator-B; then echo "Both sides are the same program"; exit 1; fi
       # Fails when a run fails or when the two sides do not write the same bytes.
       - name: Measure
+        if: ${{ !inputs.profile_only }}
         env:
           AB_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           AB_RUNNER: ubuntu-24.04
@@ -65,10 +71,11 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
+          mkdir -p results
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf record -q -F 199 -g -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" project > /dev/null
+          perf record -q -F 199 -g -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" "$PWD/project" > /dev/null
           report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200; }
           {
             echo "== steps (thread names)"; report --no-children --sort comm | head -12
@@ -85,10 +92,11 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: bench-horizon-generator
+          name: ${{ inputs.profile_only && 'profile' || 'bench' }}-horizon-generator
           path: results/
 
   generator-tests:
+    if: ${{ !inputs.profile_only }}
     name: mod API generator tests (${{ matrix.side }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
