@@ -1,0 +1,13 @@
+{
+  "id": "horizon-generator",
+  "title": "Mod API generator: today against all fixes",
+  "part": "mod API generator",
+  "change": "Today's generator (A) against the one with every fix in horizon/generator.diff (B)",
+  "covers": [{"workflow": "checks", "job": "verify (mod API)", "step": "The generated mod API stays as it was"}],
+  "states": {"warm": {"warmup": 1}},
+  "sides": {
+    "A": {"run": ["{here}/bin/generator-{side}", "{work}/out", "{repo}"]},
+    "B": {"run": ["{here}/bin/generator-{side}", "{work}/out", "{repo}"]}
+  },
+  "same": ["{work}/out"]
+}

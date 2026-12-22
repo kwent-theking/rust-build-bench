@@ -1,10 +1,10 @@
 name: report
 
-# Publishes the results page: after every bench run, and by hand.
+# Publishes the results page: after every bench or horizon run, and by hand.
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: [bench]
+    workflows: [bench, horizon]
     types: [completed]
 
 permissions:

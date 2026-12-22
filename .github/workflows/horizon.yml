@@ -1,0 +1,99 @@
+name: horizon
+
+# Horizon as it is today (A) against Horizon with the fixes in horizon/ (B). Nothing is sent to Horizon.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: horizon
+  cancel-in-progress: false
+
+env:
+  HORIZON: f66d00dd91300a0affb8a47c1163c0ded288d744
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  generator:
+    name: mod API generator, slow against new
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON }}
+          path: project
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build both generators
+        working-directory: project
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          mkdir -p ../bench/bin
+          build() {
+            cargo build --locked -p horizon-mod-api-gen --example hook_snapshot
+            cp "$CARGO_TARGET_DIR/debug/examples/hook_snapshot" "../bench/bin/generator-$1"
+          }
+          build A
+          git apply ../horizon/generator.diff
+          build B
+          git apply -R ../horizon/generator.diff
+          git diff --exit-code
+          if cmp -s ../bench/bin/generator-A ../bench/bin/generator-B; then echo "Both sides are the same program"; exit 1; fi
+      # Fails when a run fails or when the two sides do not write the same bytes.
+      - name: Measure
+        env:
+          AB_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AB_RUNNER: ubuntu-24.04
+          PYTHONUNBUFFERED: "1"
+        run: |
+          mkdir -p results
+          python3 bench/ab.py horizon/generator.json --repo project --results results --work "$RUNNER_TEMP/work" --runs 6 \
+            2>&1 | tee results/horizon-generator.summary.txt
+      - name: Write the job summary
+        if: always()
+        run: |
+          if [ -f results/horizon-generator.summary.txt ]; then
+            { echo '~~~~~~text'; cat results/horizon-generator.summary.txt; echo '~~~~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-horizon-generator
+          path: results/
+
+  generator-tests:
+    name: mod API generator tests (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [today, fixed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON }}
+          path: project
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - if: matrix.side == 'fixed'
+        working-directory: project
+        run: git apply ../horizon/generator.diff
+      - working-directory: project
+        run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage
