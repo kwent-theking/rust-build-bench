@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: bench
+  group: bench-${{ inputs.project }}
   cancel-in-progress: false
 
 jobs:

@@ -40,8 +40,8 @@ Raw measurements and verdicts go to `bench/results/`. `python report/build_repor
 
 The workflows build third-party code. The jobs that build it have read-only permissions, no secrets and no
 stored git credentials; only the separate job that publishes the page may write to Pages.
-A run can take hours of runner time. One `bench` run executes at a time and one more can wait; dispatching a third
-cancels the waiting one. To measure the small and large projects together, choose "all but horizon".
+A run can take hours of runner time. Different projects can run at once; for one project, one run executes and one more
+can wait.
 
 A large project may not finish every change within its `minutes`; such a change is reported as not measured. In the
 test result, check the passed count and exit code: tests that fail the same way both times also count as "the same".
