@@ -8,13 +8,14 @@ permissions:
 
 jobs:
   prove:
-    name: prove on ${{ matrix.os }}
+    name: prove on ${{ matrix.os }}, Rust ${{ matrix.rust }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
+        rust: [1.99.1, 1.100.1]
     defaults:
       run:
         shell: bash
@@ -23,9 +24,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the toolchain
+        env:
+          RUST: ${{ matrix.rust }}
         run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$RUST" >> "$GITHUB_ENV"
       - name: Test with fake folders
         run: |
           python=$(command -v python || command -v python3)
@@ -34,3 +37,10 @@ jobs:
         run: |
           python=$(command -v python || command -v python3)
           "$python" cache/prove.py "$RUNNER_TEMP/proof"
+      - name: Show the build folder of a failed proof
+        if: failure()
+        run: |
+          cd "$RUNNER_TEMP/proof/workspace"
+          find target -not -path '*/incremental/*' | sort | head -n 150
+          touch app/src/main.rs
+          cargo build --message-format=json | cut -c 1-1500
