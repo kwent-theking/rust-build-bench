@@ -61,6 +61,21 @@ jobs:
           mkdir -p results
           python3 bench/ab.py horizon/generator.json --repo project --results results --work "$RUNNER_TEMP/work" --runs 6 \
             2>&1 | tee results/horizon-generator.summary.txt
+      - name: Where the fixed generator still spends its time
+        if: always()
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf record -q -F 199 -g -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" project > /dev/null
+          report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200; }
+          {
+            echo "== steps (thread names)"; report --no-children --sort comm | head -12
+            echo "== own time"; report --no-children --sort symbol | head -40
+            echo "== with what they call"; report --children --sort comm,symbol | grep -iE "mod_api_gen|mod_source|mod_surface" | head -90
+          } > results/generator-profile.txt
+          cat results/generator-profile.txt
       - name: Write the job summary
         if: always()
         run: |
