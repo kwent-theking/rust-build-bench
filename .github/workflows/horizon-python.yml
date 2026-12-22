@@ -47,7 +47,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           mkdir -p results
-          python bench/ab.py horizon/python-tests.json --repo ab-python/A --results results --work "$RUNNER_TEMP/work" --runs 4 \
+          python bench/ab.py horizon/python-tests.json --repo ab-python/A --results results --work "$RUNNER_TEMP/work" --state cold --runs 4 \
             2>&1 | tee results/horizon-python-tests.summary.txt
       - name: Every test ran on both sides
         if: always()

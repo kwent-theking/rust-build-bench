@@ -41,8 +41,8 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --component clippy
-          echo "RUSTUP_TOOLCHAIN=1.99.1" >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
       - name: Windows target without Microsoft's compiler
         if: runner.os == 'Linux'
         run: |
