@@ -4,7 +4,7 @@ name: report
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: [bench, horizon]
+    workflows: [bench, horizon, horizon-stage]
     types: [completed]
 
 permissions:

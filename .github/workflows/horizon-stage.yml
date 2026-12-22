@@ -1,0 +1,284 @@
+# Horizon's mod API check on a pull request. A: main's build folder holds hook_snapshot and wire_layouts, as today.
+# B: horizon-stage too. Measured: the pull request's `cargo build -p horizon-stage`. Nothing is sent to Horizon.
+# Main's folder is built `behind` commits before the measured one: main merges about 4 commits an hour.
+name: horizon-stage
+on:
+  workflow_dispatch:
+    inputs:
+      stage_head:
+        description: "The commit measured as a pull request (a SHA of main)"
+        default: 6c374a7e
+      behind:
+        description: How many commits before it main's cache was built
+        default: "8"
+      runs:
+        description: Measured runs per side
+        default: "6"
+permissions:
+  contents: read
+concurrency:
+  group: horizon-stage
+  cancel-in-progress: false
+env:
+  HORIZON_TELEMETRY_URL: "off"
+  RUNS: ${{ inputs.runs }}
+  BEHIND: ${{ inputs.behind }}
+jobs:
+  ab:
+    name: ${{ matrix.part }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: stage
+            runner: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      PART: ${{ matrix.part }}
+      HEAD_SHA: ${{ inputs.stage_head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          if [ "$PART" = wasm ]; then
+            version=$(cat tools/ci/rust-version)
+            rustup toolchain install "$version-x86_64-pc-windows-msvc" --profile minimal
+            echo "RUSTUP_TOOLCHAIN=$version-x86_64-pc-windows-msvc" >> "$GITHUB_ENV"
+          else
+            rustup toolchain install stable --profile minimal --component clippy
+            echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          fi
+          if [ "$PART" = stage ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev mold
+            # As verify-mod-api builds: tools/ci/build_folder.sh and its mold step.
+            echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C linker-features=-lld -C link-arg=-fuse-ld=mold -Zthreads=8" >> "$GITHUB_ENV"
+          else
+            # As Swatinem/rust-cache sets it.
+            echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          fi
+      - name: Write the harness
+        run: |
+          cat > "$RUNNER_TEMP/ci_ab.py" <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import platform
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          PART, RUNS, BEHIND = os.environ["PART"], int(os.environ["RUNS"]), int(os.environ["BEHIND"])
+          TEMP = Path(os.environ["RUNNER_TEMP"])
+          ROOT, TARGET, MTIMES = Path.cwd(), Path.cwd() / "target", TEMP / "source_mtimes.py"
+          SNAPSHOT = "ci-ab/source-mtimes.json"  # in the target folder, so that one archive holds both
+          RESULTS = TEMP / "results"
+          CARGO = {
+              "stage": ["cargo", "build", "--locked", "-p", "horizon-stage", "--bin", "horizon-stage"],
+              "clippy": ["cargo", "clippy", "--all-targets", "--locked", "--no-default-features", "-p", "horizon-client",
+                         "-p", "horizon-threads", "-p", "horizon-perf-format", "-p", "horizon-perf-share",
+                         "-p", "horizon-server", "--", "-D", "warnings"],
+              "wasm": ["cargo", "test", "--locked", "--target", "x86_64-pc-windows-msvc", "-p", "horizon-mod-wasm",
+                       "--lib", "module_cache"],
+          }[PART]
+          GENERATOR = ["cargo", "build", "--locked", "-p", "horizon-mod-api-gen", "--example", "hook_snapshot"]
+          LAYOUTS = ["cargo", "build", "--locked", "-p", "horizon-mod-api", "--example", "wire_layouts"]
+          COVERS = {
+              "stage": ("verify (mod API)", "The mod API keeps what mods built before it use",
+                        "warm horizon-stage on main's build folder"),
+              "clippy": ("native clippy (windows-latest)", "Lint the server build and platform-specific crates",
+                         "keep the workspace's crates and their files' dates in the cache"),
+              "wasm": ("verify (Windows Wasm cache, mod-wasm)", "Test the Windows Wasm module cache",
+                       "keep the workspace's crates and their files' dates in the cache"),
+          }
+
+
+          def output(*command):
+              return subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+
+
+          def cargo(command):
+              """(seconds, exit code, crates compiled); its output goes to the job log."""
+              began = time.perf_counter()
+              done = subprocess.run(command, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+              seconds = time.perf_counter() - began
+              print(done.stderr, flush=True)
+              return seconds, done.returncode, len(re.findall(r"^\s*(?:Compiling|Checking) ", done.stderr, re.M))
+
+
+          def must(command):
+              seconds, status, crates = cargo(command)
+              if status:
+                  raise SystemExit(f"{command}: exit code {status}")
+              return seconds, crates
+
+
+          def checkout(commit):
+              subprocess.run(["git", "checkout", "--quiet", "--force", "--detach", commit], check=True)
+
+
+          def date_every_file_now():
+              """A new runner's checkout: every tracked file and folder is newer than the cache."""
+              now = time.time()
+              for name in output("git", "ls-tree", "-r", "-t", "--name-only", "-z", "HEAD").split("\0"):
+                  if name and os.path.lexists(name) and not os.path.islink(name):
+                      os.utime(name, (now, now))
+
+
+          def restore_dates():
+              subprocess.run([sys.executable, str(MTIMES), str(TARGET / SNAPSHOT)], check=True)
+
+
+          def drop_workspace_crates():
+              """What Swatinem/rust-cache v2.9.3 removes before it saves (src/cleanup.ts): from each profile folder all
+              but build, .fingerprint and deps, and there every package whose manifest is inside the workspace."""
+              meta = json.loads(output("cargo", "metadata", "--all-features", "--format-version", "1", "--locked"))
+              kinds = {"lib", "cdylib", "dylib", "rlib", "staticlib", "proc-macro"}
+              keep = set()
+              for package in meta["packages"]:
+                  if Path(package["manifest_path"]).is_relative_to(ROOT):
+                      continue
+                  targets = [t["name"] for t in package["targets"] if kinds & set(t["kind"])]
+                  for name in [package["name"], *targets]:
+                      plain = name.replace("-", "_")
+                      keep |= {name, plain, f"lib{plain}"}
+
+              def remove(path):
+                  shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+
+              def clean(folder):
+                  for entry in list(folder.iterdir()):
+                      if not entry.is_dir():
+                          if entry.name != "CACHEDIR.TAG":
+                              entry.unlink()
+                      elif any((entry / part).exists() for part in ("build", ".fingerprint", "deps")):
+                          for part in list(entry.iterdir()):
+                              if part.name not in ("build", ".fingerprint", "deps"):
+                                  remove(part)
+                                  continue
+                              for item in list(part.iterdir()):
+                                  if item.name not in keep and item.name.rpartition("-")[0] not in keep:
+                                      remove(item)
+                      else:
+                          clean(entry)
+              clean(TARGET)
+
+
+          def tar(*arguments):
+              # actions/cache's own format: --posix keeps the dates' fractions of a second.
+              # On Windows Git's GNU tar, as actions/cache: a bare "tar" there is System32's bsdtar.
+              program = ["C:/Program Files/Git/usr/bin/tar.exe", "--force-local"] if os.name == "nt" else ["tar"]
+              began = time.perf_counter()
+              subprocess.run([*program, "--posix", "--use-compress-program", arguments[0], *arguments[1:]], check=True)
+              return time.perf_counter() - began
+
+
+          def pack(side):
+              archive = TEMP / f"{side}.tzst"
+              tar("zstd -T0", "-cf", archive.as_posix(), "-C", ROOT.as_posix(), "target")
+              return archive
+
+
+          def unpack(archive):
+              if TARGET.exists():
+                  shutil.rmtree(TARGET)
+              return tar("zstd -d", "-xf", archive.as_posix(), "-C", ROOT.as_posix())
+
+
+          def build_main_cache(base):
+              """Main's run at `base`; one archive per side."""
+              checkout(base)
+              restore_dates()
+              if PART == "stage":
+                  must(GENERATOR)
+                  must(LAYOUTS)
+                  archives = {"A": pack("A")}
+                  must(CARGO)
+                  return archives | {"B": pack("B")}
+              must(CARGO)
+              archives = {"B": pack("B")}
+              drop_workspace_crates()
+              return archives | {"A": pack("A")}
+
+
+          def measure(side, archive, head):
+              checkout(head)
+              date_every_file_now()
+              started = dt.datetime.now(dt.timezone.utc)
+              unpacked = unpack(archive)
+              began = time.perf_counter()
+              if PART == "stage" or side == "B":
+                  restore_dates()
+              dated = time.perf_counter() - began
+              if PART == "stage":
+                  must(GENERATOR)  # the step before it, on both sides
+              built, status, crates = cargo(CARGO)
+              seconds = built if PART == "stage" else unpacked + dated + built
+              return {"side": side, "started": started.isoformat(timespec="seconds"), "seconds": round(seconds, 3),
+                      "status": status, "free_ram_mb": None, "crates": crates, "build_seconds": round(built, 3),
+                      "unpack_seconds": round(unpacked, 3), "archive_mb": archive.stat().st_size >> 20}
+
+
+          def main():
+              if not re.fullmatch(r"[0-9a-f]{8,40}", os.environ["HEAD_SHA"]) or RUNS < 1 or BEHIND < 1:
+                  raise SystemExit("HEAD_SHA must be a commit, runs and behind at least 1")
+              RESULTS.mkdir()
+              shutil.copy("tools/ci/source_mtimes.py", MTIMES)  # both commits are dated by the same script
+              head = output("git", "rev-parse", "--verify", os.environ["HEAD_SHA"] + "^{commit}")
+              base = output("git", "rev-parse", "--verify", f"{head}~{BEHIND}")
+              archives = build_main_cache(base)
+              job, step, change = COVERS[PART]
+              server, repo, run = (os.environ[f"GITHUB_{name}"] for name in ("SERVER_URL", "REPOSITORY", "RUN_ID"))
+              fixed = {"schema": 1, "project": "horizon", "experiment": f"ci-cache-{PART}", "title": job, "part": job,
+                       "change": change, "covers": [{"workflow": "checks", "job": job, "step": step}],
+                       "state": f"main's cache {BEHIND} commits behind",
+                       "batch": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"), "commit": head,
+                       "game": "26.4.1",
+                       "machine": {"os": platform.platform(), "cpu": platform.processor() or platform.machine(),
+                                   "cores": os.cpu_count(), "runner": os.environ.get("ImageOS", "hosted"),
+                                   "python": platform.python_version()},
+                       "note": f"base {base}; the cache's download is not measured", "link": f"{server}/{repo}/actions/runs/{run}"}
+              order = [(block, side) for block in range(RUNS) for side in ("AB" if block % 2 == 0 else "BA")]
+              rows = []
+              for position, (block, side) in enumerate(order):
+                  row = {**fixed, "block": block, "position": position, **measure(side, archives[side], head)}
+                  rows.append(row)
+                  with (RESULTS / f"ci-cache-{PART}.jsonl").open("a", encoding="utf-8", newline="\n") as file:
+                      file.write(json.dumps(row) + "\n")
+              table = "| run | side | seconds | build | unpack | crates | archive MB | status |\n|---|---|---|---|---|---|---|---|\n"
+              table += "".join(f"| {r['position']} | {r['side']} | {r['seconds']} | {r['build_seconds']} | {r['unpack_seconds']} "
+                               f"| {r['crates']} | {r['archive_mb']} | {r['status']} |\n" for r in rows)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"### {job}: cache {BEHIND} commits behind {head[:8]}\n\n{table}")
+              print(table)
+              return any(row["status"] for row in rows)
+
+
+          sys.exit(main())
+          PY
+      - name: Measure
+        run: |
+          python=python3
+          [ "$RUNNER_OS" = Windows ] && python=python
+          "$python" "$RUNNER_TEMP/ci_ab.py"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-horizon-ci-${{ matrix.part }}
+          path: ${{ runner.temp }}/results/*.jsonl
+          if-no-files-found: warn
+          retention-days: 14
