@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Writes an empty library: see clang-cl beside it.
+for argument in "$@"; do
+  case $argument in -out:*|/out:*|-OUT:*|/OUT:*) printf '!<arch>\n' > "${argument:5}"; exit 0 ;; esac
+done
+echo "fake llvm-lib: no /out: given" >&2
+exit 1

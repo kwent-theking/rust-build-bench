@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Stands in for Microsoft's C compiler while linting: clippy never links, so C objects may be empty.
+# Questions about the compiler itself (-E, --version) go to the real clang-cl.
+output='' compiles=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -E|/E|-EP|/EP|--version|-\?|/\?) exec "${REAL_CLANG_CL:?}" "$@" ;;
+    -c|/c) compiles=1 ;;
+    -Fo*|/Fo*) output=${1:3}; output=${output#:} ;;
+    -o) shift; output=$1 ;;
+  esac
+  shift
+done
+[ -n "$compiles" ] && [ -n "$output" ] || { echo "fake clang-cl: only compiles to an object file" >&2; exit 1; }
+: > "$output"

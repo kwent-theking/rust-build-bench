@@ -1,0 +1,93 @@
+# Horizon's Windows clippy, the check most pull requests wait for: on Windows as today, and on Linux for the Windows
+# target. `compare` fails unless both lint the same crates and catch the same planted mistakes. Nothing goes to Horizon.
+name: horizon-clippy
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Measured runs per side
+        default: "3"
+      behind:
+        description: How many commits before the measured one main's cache was built
+        default: "8"
+permissions:
+  contents: read
+concurrency:
+  group: horizon-clippy
+  cancel-in-progress: false
+jobs:
+  lint:
+    name: lint on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: f66d00dd91300a0affb8a47c1163c0ded288d744
+          path: horizon-source
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=1.99.1" >> "$GITHUB_ENV"
+      - name: Windows target without Microsoft's compiler
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 clang-tools-18 llvm-18
+          chmod +x horizon/fake-msvc/*
+          {
+            echo "REAL_CLANG_CL=/usr/bin/clang-cl-18"
+            echo "CC_x86_64_pc_windows_msvc=$PWD/horizon/fake-msvc/clang-cl"
+            echo "CXX_x86_64_pc_windows_msvc=$PWD/horizon/fake-msvc/clang-cl"
+            echo "AR_x86_64_pc_windows_msvc=$PWD/horizon/fake-msvc/llvm-lib"
+          } >> "$GITHUB_ENV"
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Measure
+        env:
+          HORIZON_TELEMETRY_URL: "off"
+          CARGO_TERM_COLOR: never
+          RUNS: ${{ inputs.runs }}
+          BEHIND: ${{ inputs.behind }}
+        run: |
+          python=$(command -v python || command -v python3)
+          "$python" horizon/clippy_ab.py horizon-source work/results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: clippy-${{ matrix.os }}
+          path: work/results
+          retention-days: 30
+  compare:
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: Same crates, same mistakes caught
+        run: |
+          cat clippy-*/rows.jsonl
+          for os in windows-2025 ubuntu-24.04; do
+            cat "clippy-$os"/linted-*.txt | sort -u > "$os.txt"
+            wc -l "$os.txt"
+          done
+          status=0
+          diff windows-2025.txt ubuntu-24.04.txt || status=1
+          cat clippy-windows-2025/caught.txt
+          diff clippy-windows-2025/caught.txt clippy-ubuntu-24.04/caught.txt || status=1
+          [ "$(wc -l < clippy-windows-2025/caught.txt)" -ge 4 ] || { echo "not every planted mistake was caught"; status=1; }
+          exit $status
