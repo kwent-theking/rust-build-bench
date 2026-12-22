@@ -1,0 +1,51 @@
+"""Stands in for cargo in the tests: no compiler, only sleeps and canned answers.
+
+FAKE_CONFIG (JSON) is the project's own cargo config, FAKE_BREAK_TESTS and FAKE_FAIL_BUILD name a change id whose
+switch makes the tests or the build fail. A build leaves the time it stands for in the target folder, so the tests need
+not depend on how busy the machine is.
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+SWITCHES = {"no-incremental": "CARGO_INCREMENTAL=0", "parallel-front-end": "-Zthreads=8"}
+
+
+def main() -> int:
+    words = sys.argv[1:]
+    said = " ".join([*words, os.environ.get("RUSTFLAGS", ""),
+                     f"CARGO_INCREMENTAL={os.environ.get('CARGO_INCREMENTAL', '1')}"])
+    on = {change for change, switch in SWITCHES.items() if switch in said}
+    if "fetch" in words:
+        return 0
+    if "metadata" in words:
+        lib = {"kind": ["lib"], "src_path": str(Path.cwd() / "lib.rs")}
+        print(json.dumps({"packages": [{"id": "demo", "targets": [lib]}], "workspace_default_members": ["demo"]}))
+        return 0
+    if "config" in words:
+        found = json.loads(os.environ.get("FAKE_CONFIG", "{}")).get(words[-1])
+        if found is None:
+            return 101
+        print(json.dumps(found))
+        return 0
+    if os.environ.get("FAKE_FAIL_BUILD") in on:
+        print("error: could not compile")
+        return 101
+    if "test" in words:
+        if os.environ.get("FAKE_BREAK_TESTS") in on:
+            print("test result: FAILED. 6 passed; 1 failed; 0 ignored")
+            return 101
+        print("test result: ok. 7 passed; 0 failed; 0 ignored")
+        return 0
+    seconds = 0.3 * (0.2 if "parallel-front-end" in on else 1) * (2.5 if "no-incremental" in on else 1)
+    time.sleep(seconds)
+    target = Path(os.environ["CARGO_TARGET_DIR"])
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "built").write_text(str(seconds), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

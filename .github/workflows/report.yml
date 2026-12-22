@@ -1,0 +1,59 @@
+name: report
+
+# Publishes the results page: after every bench run, and by hand.
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [bench]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: report
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # One artifact per project and runner. What is inside was written beside third-party code: it is only read as data.
+      - name: Download the newest measurements of every project
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/measured" pages
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | select(.name | test("^bench-[A-Za-z0-9._-]+$")) | [.created_at, .name, .workflow_run.id] | @tsv' \
+            | sort -r | awk -F '\t' '!seen[$2]++' > "$RUNNER_TEMP/newest.tsv"
+          while IFS=$'\t' read -r _ name run; do
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/measured/$name"
+          done < "$RUNNER_TEMP/newest.tsv"
+          cut -f 2,3 "$RUNNER_TEMP/newest.tsv"
+      - name: Build the page
+        run: python3 report/build_report.py --results "$RUNNER_TEMP/measured" --out pages/index.html
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: pages/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,144 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Which project to measure
+        type: choice
+        default: hyperfine
+        options:
+          - hyperfine
+          - ripgrep
+          - nushell
+          - horizon
+          - all but horizon
+      os:
+        description: Runner (default = the one in projects.json)
+        type: choice
+        default: default
+        options:
+          - default
+          - ubuntu-24.04
+          - windows-2025
+          - macos-15
+      runs:
+        description: Measured runs per side, 3 to 20 (empty = the one in projects.json)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          PROJECT: ${{ inputs.project }}
+          OS: ${{ inputs.os }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          project, system, runs = os.environ["PROJECT"], os.environ["OS"], os.environ["RUNS"].strip()
+          if runs and not (runs.isdecimal() and 3 <= int(runs) <= 20):
+              raise SystemExit("runs must be a whole number from 3 to 20")
+          with open("projects.json", encoding="utf-8") as file:
+              projects = json.load(file)
+          chosen = [p for p in projects if p["name"] == project or (project == "all but horizon" and p["name"] != "horizon")]
+          if not chosen:
+              raise SystemExit("unknown project")
+          include = []
+          for p in chosen:
+              for runner in p["os"] if system == "default" else [system]:
+                  if "windows-msvc" in p["build"] and not runner.startswith("windows"):
+                      raise SystemExit(f"{p['name']} can only be measured on Windows")
+                  include.append({**p, "os": runner, "apt": " ".join(p["apt"]), "runs": int(runs or p["runs"])})
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+              file.write("matrix=" + json.dumps({"include": include}) + "\n")
+          PY
+
+  bench:
+    needs: plan
+    name: ${{ matrix.name }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: project
+          persist-credentials: false
+      - name: Install the toolchain
+        env:
+          RUST: ${{ matrix.rust }}
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$RUST" >> "$GITHUB_ENV"
+      - name: Install system packages and mold
+        if: runner.os == 'Linux'
+        env:
+          APT: ${{ matrix.apt }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends mold $APT
+      - name: Measure
+        timeout-minutes: 330
+        env:
+          NAME: ${{ matrix.name }}-${{ matrix.os }}
+          BUILD: ${{ matrix.build }}
+          TESTS: ${{ matrix.test }}
+          TOUCH: ${{ matrix.touch }}
+          STATES: ${{ matrix.states }}
+          ONLY: ${{ matrix.only }}
+          RUNS: ${{ matrix.runs }}
+          MINUTES: ${{ matrix.minutes }}
+          AB_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AB_RUNNER: ${{ matrix.os }}
+          PYTHONUTF8: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          mkdir -p results
+          python=$(command -v python || command -v python3)
+          "$python" bench/buildbench.py project --name "$NAME" --command "$BUILD" --tests "$TESTS" \
+            --touch "project/$TOUCH" --states "$STATES" --only "$ONLY" --runs "$RUNS" --minutes "$MINUTES" \
+            --results results --work "$RUNNER_TEMP/work" 2>&1 | tee "results/$NAME.summary.txt"
+      - name: Write the job summary
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}-${{ matrix.os }}
+        run: |
+          if [ -f "results/$NAME.summary.txt" ]; then
+            { echo '~~~~~~text'; cat "results/$NAME.summary.txt"; echo '~~~~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.name }}-${{ matrix.os }}
+          path: results/
+          if-no-files-found: warn

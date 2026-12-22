@@ -1,0 +1,68 @@
+# rust-build-bench
+
+Finds out what makes a Rust project build faster, by measuring it.
+
+It tries known speed-ups one at a time, simple ones first: incremental compilation off, optimised procedural macros,
+the parallel compiler front end, another linker (mold on Linux, rust-lld on Windows). Options that change what is
+built (less debug information) are tried only with `--allow-output-changes`. No file of your project is edited.
+
+## Quick start, locally
+
+You need Python 3, git, Rust, and a project with an up-to-date `Cargo.lock`. From this folder:
+
+```
+python bench/buildbench.py path/to/project --name myproject
+```
+
+Useful options:
+
+| Option | Meaning |
+|--------|---------|
+| `--command "build --locked"` | the cargo command to make faster |
+| `--tests "test --locked"` | the cargo command that proves nothing broke (`""` for none) |
+| `--touch path/to/lib.rs` | the file a warm build finds changed; pick one that your command really compiles |
+| `--states cold,warm` | which kinds of build to measure |
+| `--runs 5` | measured runs per side, at least 3 |
+| `--minutes 300` | start no new pair of runs after this long |
+| `--only no-incremental,mold` | try only these changes |
+
+Raw measurements and verdicts go to `bench/results/`. `python report/build_report.py --results FOLDER
+--verdicts FOLDER/myproject.verdicts.json --out page.html` turns one project's results into one HTML page.
+
+## Quick start, in GitHub Actions
+
+1. Copy this repository and enable Actions.
+2. To measure your own project, add an entry to `projects.json` (pin it to a full commit SHA) and add its name to the
+   `project` choices in `.github/workflows/bench.yml`.
+3. Run the `bench` workflow. The printed result is in the job summary; raw data is the job's artifact.
+4. The `report` workflow then publishes the newest results of every project as one page. Set Settings > Pages > Source
+   to "GitHub Actions" once for that.
+
+The workflows build third-party code. The jobs that build it have read-only permissions, no secrets and no
+stored git credentials; only the separate job that publishes the page may write to Pages.
+A run can take hours of runner time. One `bench` run executes at a time and one more can wait; dispatching a third
+cancels the waiting one. To measure the small and large projects together, choose "all but horizon".
+
+A large project may not finish every change within its `minutes`; such a change is reported as not measured. In the
+test result, check the passed count and exit code: tests that fail the same way both times also count as "the same".
+
+## Cold, warm, A and B
+
+- **Cold**: the build folder is emptied first. Dependencies are already downloaded.
+- **Warm**: the project was built, then one source file was touched and it is built again.
+- **A** is the project with the changes kept so far. **B** is A plus one more change. Both run on the same machine in
+  alternating order (A B, B A, ...), so a slow machine affects both alike.
+
+## How a change is judged
+
+For each state, the tool divides A's median time by B's and computes a 95 % bootstrap range. A change is kept only if,
+in at least one state, the low end of the range is above 1.02, and in no state the high end is below 0.98. A failed
+build, or too few runs, means it is dropped. At the end everything kept is compared with the untouched project, and the
+tests run both ways and must give the same results.
+
+## Limits
+
+- Shared runners are noisy. Small gains may not show; a few runs give wide ranges.
+- Free runners are not the same machines as paid or self-hosted ones. A result may not carry over.
+- Only the listed commands are measured, not a whole CI pipeline.
+- A 5x speed-up is a goal for Horizon, not a promise. Nothing here claims any result.

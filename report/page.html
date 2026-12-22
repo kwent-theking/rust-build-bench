@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src '/*HASH*/'; base-uri 'none'; form-action 'none'">
+<title>Rust build times: past builds and A/B tests</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<header class="top">
+  <h1>Rust build times</h1>
+  <p id="coverage"></p>
+  <button id="theme" type="button">Dark</button>
+</header>
+<main>
+  <section aria-labelledby="gains-title">
+    <h2 id="gains-title">What each change brings</h2>
+    <div id="gains"></div>
+  </section>
+  <section aria-labelledby="explore-title">
+    <h2 id="explore-title">Explore the measurements</h2>
+    <div id="sources" class="switch" role="group" aria-label="Which measurements"></div>
+    <div id="filters" class="filters"></div>
+    <div id="views" class="views" role="group" aria-label="View"></div>
+    <div class="over"><p id="shown" aria-live="polite"></p><div id="options" class="filters"></div></div>
+    <div id="plot"></div>
+  </section>
+  <section aria-labelledby="notes-title" class="notes">
+    <h2 id="notes-title">How to read this</h2>
+    <ul id="notes"></ul>
+  </section>
+</main>
+<div id="tip" role="tooltip" hidden></div>
+<p id="spoken" class="unseen" aria-live="polite"></p>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>/*SCRIPT*/</script>
+</body>
+</html>
