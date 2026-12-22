@@ -1,7 +1,9 @@
 # Cache manager
 
-Status: written, tested only with fake folders and canned Cargo messages. **Not yet proven with a real Cargo**: that is
-what the `cache-manager` workflow does, and it has not run.
+Status: the proof with a real Cargo passed on Rust 1.99.1 (Ubuntu and Windows,
+[run 50979186043](https://github.com/kwent-theking/rust-build-bench/actions/runs/50979186043)). The same run failed on
+1.100.1, where Cargo's new build folder layout is the default: `record` refused and nothing was deleted. Support for that
+layout was written afterwards and is **tested only with fake folders** until the workflow runs again.
 
 Goal: when a library gets a new version, only that library and what depends on it are compiled again, and the files of
 the old version are deleted. The cache stays under a size limit without anyone cleaning it by hand.
@@ -35,19 +37,25 @@ files: a mistake there gives wrong builds, a mistake in deleting costs a rebuild
 
 ## How it decides
 
-A **unit** is one crate built one way. In a profile folder, the entries in `.fingerprint`, `deps`, `build` and
-`examples` that carry the same 16 hex digits belong to one unit.
+A **unit** is one crate built one way, named by 16 hex digits. Both layouts of a profile folder are read, also side by
+side after an upgrade:
+
+- up to Cargo 1.99: the entries in `.fingerprint`, `deps`, `build` and `examples` that carry the same digits;
+- from Cargo 1.100: one folder `build/<package>/<digits>/` with `fingerprint/`, `out/` and `run/`.
+
+A unit of one layout is never kept by a record of the other: after an upgrade the old files go by the normal rules.
 
 1. `record` runs the command with `--message-format=json-render-diagnostics` and reads which files Cargo names, fresh or
    not. It keeps the latest record of each command (arguments, folder and flag variables), with the compiler version,
    the `Cargo.lock` hash and, per unit, the name, version and time of last use. All of it is in
    `target/cachekeeper.json`.
 2. Cargo does **not** name every file it uses. For binaries and the workspace's own libraries it names the copy without a
-   hash (`debug/app`) instead of `deps/app-HASH`
+   hash (`debug/app`) instead of the file inside the unit
    ([link_targets](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/mod.rs)). `record` finds the hashed file that is the same file (hard link) or has the same
    bytes. If there is none, every unit of that name is kept.
-3. A few units have a hash only on their `.fingerprint` folder (the project's own programs with MSVC, its dynamic
-   libraries everywhere). Such a folder alone is always kept.
+3. In the old layout a few units have a hash only on their `.fingerprint` folder (the project's own programs with MSVC,
+   its dynamic libraries everywhere). In the new one Cargo leaves folders that hold only an empty `out/`. A unit with no
+   file besides its fingerprint is always kept.
 4. A unit that no record uses is deleted after the grace period, counted from its last recorded use or newest file.
 5. Over `--max-gb`, the other unused units go too, longest unused first. A unit a record uses never goes, so the limit
    can be missed; `clean` says so.
@@ -68,8 +76,8 @@ A **unit** is one crate built one way. In a profile folder, the entries in `.fin
 ## Limits
 
 - A command recorded once and never again keeps its units for good. Delete `cachekeeper.json` and record again.
-- A separate `build.build-dir` is refused. Cargo's new build folder layout (unstable,
-  `-Zbuild-dir-new-layout`) is not recognised, so nothing in it is touched.
+- A separate `build.build-dir` is refused. Cargo calls the build folder layout internal and may change it again; a
+  layout this tool does not know is refused by `record` and left alone by `clean`.
 - A build started through anything other than `record` does not count as use.
 - Cargo takes no locks on NFS, so neither does its build protect itself from a clean there. Do not use it on NFS.
 
@@ -77,12 +85,11 @@ A **unit** is one crate built one way. In a profile folder, the entries in `.fin
 
 `python -m unittest tests/test_cache_manager.py`: fake folders, no compiler.
 
-The `cache-manager` workflow (run by hand; Ubuntu and Windows, Cargo 1.100.1) runs those and then `cache/prove.py`,
+The `cache-manager` workflow (run by hand; Ubuntu and Windows, Cargo 1.99.1 and 1.100.1) runs those and then `cache/prove.py`,
 which builds a small workspace, updates one dependency and checks that only it and its dependents were compiled, that a
 clean during a build deletes nothing, that the old version's files are gone afterwards, that the next build compiles
 nothing and that the tests give the same results as from an empty folder.
 
-**Unproven until it has run:** all of the above with a real Cargo, including which files Cargo names, the twin matching
-and the locks against a real build. Not covered by it at all: that a clean killed halfway leaves a folder that still
+**Unproven until it has run again:** the new layout with a real Cargo 1.100, and the changed code on 1.99. Not covered by it at all: that a clean killed halfway leaves a folder that still
 builds correctly (only tested with fake folders), macOS, other targets, release profiles, and the folder
 size and Actions restore and save times with and without cleaning, which are still to be measured.

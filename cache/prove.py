@@ -94,12 +94,18 @@ class Workspace:
         return fresh
 
     def hashes(self) -> set[str]:
-        """The unit hashes of the three packages that an update of itoa changes."""
+        """The unit hashes of the three packages that an update of itoa changes, in either build folder layout."""
+        profile = self.target / "debug"
+        output = r"(?:lib)?(?:itoa|helper|hello_app|hello-app|answer|demo)"
         found = set()
-        for part in ("deps", "examples"):
-            for path in (self.target / "debug" / part).iterdir():
-                if match := re.match(r"(?:lib)?(?:itoa|helper|hello_app|answer|demo)-([0-9a-f]{16})(?:\.|$)", path.name):
+        for part in ("deps", "examples"):  # up to Cargo 1.99: deps/name-HASH
+            for path in (profile / part).glob("*"):
+                if match := re.match(output + r"-([0-9a-f]{16})(?:\.|$)", path.name):
                     found.add(match[1])
+        for package_name in CHANGED:  # from 1.100: build/package/HASH/out/name, not the build scripts
+            for path in (profile / "build" / package_name).glob("*/out/*"):
+                if re.match(output + r"(?:-[0-9a-f]{16})?(?:\.|$)", path.name):
+                    found.add(path.parts[-3])
         return found
 
     def paths(self, hashes: set[str] | None = None) -> set[str]:

@@ -336,6 +336,106 @@ class Links(Folder):
         self.assertTrue(self.left(OLD))
 
 
+class NewLayout(Folder):
+    """Cargo 1.100: build/<package>/<hash>/ with fingerprint/, out/ and run/ inside."""
+
+    def new_unit(self, package_name: str, unit: str, *outputs: str, age_days: float = 30) -> Path:
+        folder = self.target / "debug" / "build" / package_name / unit
+        (folder / "out").mkdir(parents=True, exist_ok=True)
+        paths = [self.write(folder / "fingerprint" / "lib", unit)]
+        paths += [self.write(folder / output, f"{unit} {output}") for output in outputs]
+        for path in [*paths, *(path.parent for path in paths), folder / "out", folder]:
+            self.age(path, age_days)
+        return folder
+
+    def rlib(self, package_name: str, unit: str) -> Path:
+        name = f"out/lib{package_name}-{unit}.rlib"
+        return self.new_unit(package_name, unit, name) / name
+
+    def test_the_replaced_version_goes_with_its_folders(self) -> None:
+        self.record(artifact("itoa", "1.0.0", self.rlib("itoa", OLD)))
+        self.write(self.folder / "Cargo.lock", "two")
+        self.record(artifact("itoa", "1.0.1", self.rlib("itoa", NEW)))
+        self.assertEqual(next(iter(self.state()["records"].values()))["units"], {"debug": [f"itoa/{NEW}"]})
+        _, said = self.clean("--apply", "--grace-days", "0")
+        self.assertIn("delete: itoa 1.0.0 (replaced by 1.0.1", said)
+        self.assertEqual(self.left(OLD), [])
+        self.assertEqual(len(self.left(NEW)), 5)
+
+    def test_uplifted_files_build_scripts_and_empty_folders(self) -> None:
+        """Cargo names `debug/my-app`, `debug/examples/demo` and `debug/libown.rlib`, without any hash."""
+        program = self.new_unit("my-app", APP, "out/my_app") / "out" / "my_app"
+        example = self.new_unit("my-app", SHORT, "out/demo") / "out" / "demo"
+        library = self.new_unit("own", NEW, "out/libown.rlib") / "out" / "libown.rlib"
+        script = self.new_unit("paste", SCRIPT, "out/build_script_build") / "out" / "build_script_build"
+        out_dir = self.new_unit("paste", RUN, "run/stdout") / "out"
+        empty = self.target / "debug" / "build" / "my-app" / OLD / "out"
+        empty.mkdir(parents=True)
+        self.new_unit("gone", OLD, "out/libgone.rlib")
+        (self.target / "debug" / "examples").mkdir()
+        os.link(program, self.target / "debug" / "my-app")
+        os.link(example, self.target / "debug" / "examples" / "demo")
+        shutil.copyfile(library, self.target / "debug" / "libown.rlib")
+        self.record(artifact("my-app", "0.1.0", self.target / "debug" / "my-app"),
+                    artifact("my-app", "0.1.0", self.target / "debug" / "examples" / "demo"),
+                    artifact("own", "0.1.0", self.target / "debug" / "libown.rlib"),
+                    artifact("paste", "1.0.0", script),
+                    {"reason": "build-script-executed", "package_id": f"{REGISTRY}paste@1.0.0", "out_dir": str(out_dir)})
+        self.clean("--apply", "--grace-days", "0")
+        for path in (program, example, library, script, out_dir, empty):
+            self.assertTrue(path.exists(), path)
+        self.assertFalse((self.target / "debug" / "build" / "gone").exists())
+
+    def test_without_a_twin_every_unit_of_the_package_stays(self) -> None:
+        self.new_unit("my-pkg", OLD, "out/tool")
+        uplifted = self.write(self.target / "debug" / "tool", "other bytes")
+        self.record(artifact("my-pkg", "0.1.0", uplifted), artifact("itoa", "1.0.0", self.rlib("itoa", NEW)))
+        self.clean("--apply", "--grace-days", "0")
+        self.assertEqual(len(self.left(OLD)), 5)
+
+    def test_both_layouts_in_one_folder(self) -> None:
+        old = self.unit("itoa", OLD)
+        self.unit("other", APP)
+        self.record(artifact("itoa", "1.0.0", old))
+        self.write(self.folder / "Cargo.lock", "two")
+        # The same hash in the other layout is another unit: the new record does not protect the old files.
+        self.record(artifact("itoa", "1.0.0", self.rlib("itoa", OLD)))
+        self.clean("--apply")
+        self.assertEqual(self.left(APP), [])
+        self.assertTrue(old.exists())  # recorded until a moment ago: the grace period holds it
+        self.clean("--apply", "--grace-days", "0")
+        self.assertFalse(old.exists())
+        self.assertTrue((self.target / "debug" / "build" / "itoa" / OLD / "fingerprint" / "lib").exists())
+
+    def test_interrupted_deletion_takes_the_fingerprint_first(self) -> None:
+        self.record(artifact("itoa", "1.0.1", self.rlib("itoa", NEW)))
+        gone = self.new_unit("itoa", OLD, "out/libitoa.rlib")
+        real = keeper.remove
+
+        def stop_at_out(path: Path) -> None:
+            if path.name == "out":
+                raise KeyboardInterrupt
+            real(path)
+
+        with mock.patch.object(keeper, "remove", stop_at_out), self.assertRaises(KeyboardInterrupt):
+            self.clean("--apply", "--grace-days", "0")
+        self.assertFalse((gone / "fingerprint").exists())
+        self.assertTrue((gone / "out" / "libitoa.rlib").exists())
+        self.clean("--apply", "--grace-days", "0")
+        self.assertFalse(gone.exists())
+
+    def test_a_link_as_a_unit_or_inside_one_is_kept(self) -> None:
+        outside = self.folder / "outside"
+        precious = self.write(outside / "precious")
+        self.record(artifact("itoa", "1.0.1", self.rlib("itoa", NEW)))
+        inside = self.new_unit("itoa", OLD, "out/a")
+        for link in (inside / "out" / "link", self.target / "debug" / "build" / "itoa" / APP):
+            Links.link(self, link, outside)
+        _, said = self.clean("--apply", "--grace-days", "0")
+        self.assertTrue(precious.exists() and (inside / "out" / "a").exists())
+        self.assertEqual(said.count("contains a link"), 2)
+
+
 class Locks(Folder):
     def held(self, name: str, exclusive: bool) -> None:
         self.updated()

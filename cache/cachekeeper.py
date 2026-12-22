@@ -5,6 +5,7 @@
     python cachekeeper.py clean --apply --max-gb 10
 
 `record` runs the command and notes which units (one crate built one way, named by 16 hex digits) Cargo used.
+Both build folder layouts are read: `deps/name-HASH` up to Cargo 1.99, `build/package/HASH/` from 1.100.
 `clean` deletes units that no recorded command used, holding Cargo's own locks. Whatever it does not recognise stays.
 CACHEKEEPER_CARGO and CACHEKEEPER_RUSTC replace `cargo` and `rustc` (used by the tests).
 """
@@ -32,6 +33,7 @@ CARGO_LOCKS = (".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock")
 UNIT_FOLDERS = (".fingerprint", "deps", "build", "examples")
 FLAG_VARIABLES = re.compile(r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_\w+|CARGO_PROFILE_\w+|CARGO_TARGET_\w+_RUSTFLAGS")
 UNIT_HASH = re.compile(r"-([0-9a-f]{16})(?=\.|$)")
+HEX_NAME = re.compile(r"[0-9a-f]{16}")
 MESSAGES = {"compiler-artifact", "compiler-message", "build-script-executed", "build-finished"}
 BUSY = 3
 DAY = 86400
@@ -172,13 +174,35 @@ def crate_name(file: Path) -> str:
     return stem.removeprefix("lib") if file.suffix not in ("", ".exe") else stem
 
 
-def twins(uplifted: Path) -> list[Path]:
-    """The files in deps/ or examples/ that an uplifted file (`debug/app`, no hash) is a link to or a copy of."""
+def unit_folders(profile: Path, package_name: str) -> Iterator[Path]:
+    """`build/<package>/<hash>` folders, the new layout; links are not entered."""
+    folder = profile / "build" / package_name
+    if real_folder(profile / "build") and real_folder(folder):
+        yield from (path for path in sorted(folder.iterdir()) if HEX_NAME.fullmatch(path.name))
+
+
+def is_profile(folder: Path) -> bool:
+    if real_folder(folder / ".fingerprint"):
+        return True
+    build = folder / "build"
+    return real_folder(build) and any(next(unit_folders(folder, path.name), None) for path in build.iterdir())
+
+
+def unit_ids(parts: tuple[str, ...]) -> set[str]:
+    """The units a path below a profile folder belongs to: `package/HASH` in the new layout, `HASH` in the old."""
+    if len(parts) > 2 and parts[0] == "build" and HEX_NAME.fullmatch(parts[2]):
+        return {f"{parts[1]}/{parts[2]}"}
+    return {match for part in parts for match in UNIT_HASH.findall(part)}
+
+
+def twins(uplifted: Path, package_name: str) -> list[Path]:
+    """The files in a unit that an uplifted file (`debug/app`, no hash) is a link to or a copy of."""
     in_examples = uplifted.parent.name == "examples"
-    folder = uplifted.parent if in_examples else uplifted.parent / "deps"
-    if not real_folder(folder):
-        return []
-    others = [path for path in folder.iterdir() if path != uplifted and path.suffix == uplifted.suffix]
+    profile = uplifted.parent.parent if in_examples else uplifted.parent
+    folders = [uplifted.parent if in_examples else profile / "deps",
+               *(unit / "out" for unit in unit_folders(profile, package_name) if real_folder(unit))]
+    others = [path for folder in folders if real_folder(folder) for path in folder.iterdir()
+              if path != uplifted and path.suffix == uplifted.suffix]
     wanted = os.stat(uplifted)
     same = [path for path in others if os.path.samestat(wanted, os.stat(path))]
     if not same and stat.S_ISREG(wanted.st_mode):
@@ -207,20 +231,19 @@ def used_files(target: Path, messages: list[dict[str, Any]]) -> dict[str, Any]:
                 parts = file.resolve().relative_to(target).parts
             except ValueError:
                 continue
-            depth = next((n for n in (1, 2) if n < len(parts) and (target.joinpath(*parts[:n]) / ".fingerprint").is_dir()),
-                         None)
+            depth = next((n for n in (1, 2) if n < len(parts) and is_profile(target.joinpath(*parts[:n]))), None)
             if depth is None:
                 continue
             profile = "/".join(parts[:depth])
             found = units.setdefault(profile, set())
-            hashes = {match for part in parts[depth:] for match in UNIT_HASH.findall(part)}
-            if not hashes and file.exists():
-                same = twins(target.joinpath(*parts))
-                hashes = {match for path in same for match in UNIT_HASH.findall(path.name)}
+            ids = unit_ids(parts[depth:])
+            if not ids and file.exists():
+                same = twins(target.joinpath(*parts), name)
+                ids = {unit for path in same for unit in unit_ids(path.relative_to(target).parts[depth:])}
                 if not same:
-                    whole.setdefault(profile, set()).add(crate_name(file))
-            found |= hashes
-            for unit in hashes:
+                    whole.setdefault(profile, set()).update({crate_name(file), name.replace("-", "_")})
+            found |= ids
+            for unit in ids:
                 learned[f"{profile}/{unit}"] = {"name": name, "version": version}
     return {"units": {key: sorted(value) for key, value in units.items()},
             "whole": {key: sorted(value) for key, value in whole.items()},
@@ -298,7 +321,7 @@ def remember(cargo: list[str], args: list[str], messages: list[dict[str, Any]]) 
         state = load_state(target)
         used = used_files(target, messages)
         if not any(used["units"].values()):
-            raise Refused("no unit file names found; is this the old build folder layout?")
+            raise Refused("no unit file names found; is this a build folder layout it does not know?")
         now = time.time()
         for key, unit in used.pop("learned").items():
             state["units"][key] = {**unit, "used": now}
@@ -320,26 +343,45 @@ class Unit:
     used: float = 0.0
     size: int = 0
     linked: bool = False
+    has_files: bool = False  # something besides the fingerprint
+    folder: Path | None = None  # new layout: the unit's own folder
+
+    def look(self) -> None:
+        for paths, output in ((self.fingerprints, False), (self.files, True)):
+            for top in paths:
+                for path, info in walk(top):
+                    self.linked = self.linked or is_link(info)
+                    self.used = max(self.used, info.st_mtime)
+                    if output and (is_link(info) or not stat.S_ISDIR(info.st_mode)) and path.name != ".lock":
+                        self.has_files = True
 
 
 def profile_folders(target: Path) -> list[Path]:
-    """`debug`, `release`, `<triple>/debug`, ...: every folder with a .fingerprint folder, not reached through a link."""
+    """`debug`, `release`, `<triple>/debug`, ...: every folder with units, not reached through a link."""
     found = []
     for first in sorted(target.iterdir()):
         if real_folder(first):
             for folder in [first, *sorted(path for path in first.iterdir() if real_folder(path))]:
-                if real_folder(folder / ".fingerprint"):
+                if is_profile(folder):
                     found.append(folder)
     return found
 
 
 def units_in(folder: Path) -> dict[str, Unit]:
+    """The units of a profile folder in either layout, by the ids `unit_ids` gives."""
     units: dict[str, Unit] = {}
     for kind in UNIT_FOLDERS:
         if not real_folder(folder / kind):
             continue
         for path in sorted((folder / kind).iterdir()):
             if not (match := UNIT_HASH.search(path.name)):
+                for top in unit_folders(folder, path.name) if kind == "build" else ():
+                    unit = units[f"{path.name}/{top.name}"] = Unit(name=path.name, folder=top)
+                    if not real_folder(top):
+                        unit.files = [top]
+                        continue
+                    for child in sorted(top.iterdir()):
+                        (unit.fingerprints if child.name == "fingerprint" else unit.files).append(child)
                 continue
             unit = units.setdefault(match[1], Unit())
             (unit.fingerprints if kind == ".fingerprint" else unit.files).append(path)
@@ -348,9 +390,8 @@ def units_in(folder: Path) -> dict[str, Unit]:
                 unit.name = stem
             else:
                 unit.name = unit.name or stem.removeprefix("lib")
-            for _, info in walk(path):
-                unit.linked = unit.linked or is_link(info)
-                unit.used = max(unit.used, info.st_mtime)
+    for unit in units.values():
+        unit.look()
     return units
 
 
@@ -385,17 +426,19 @@ def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: f
             continue
         used = {unit for one in records for unit in one["units"].get(profile, [])}
         whole = {name for one in records for name in one["whole"].get(profile, [])}
-        for unit_hash, unit in units_in(folder).items():
-            key = f"{profile}/{unit_hash}"
+        for unit_id, unit in units_in(folder).items():
+            key = f"{profile}/{unit_id}"
             if known := state["units"].get(key):
                 unit.name, unit.version = known["name"], known["version"]
                 unit.used = max(unit.used, known["used"])
-            if unit_hash in used or whole & {unit.name.replace("-", "_"), *map(crate_name, unit.files)}:
+            if unit_id in used or whole & {unit.name.replace("-", "_"), *map(crate_name, unit.files)}:
                 continue
-            if not unit.files:  # only a fingerprint: Cargo builds some used units without the hash in file names
+            # A fingerprint alone can belong to a used unit (old layout, no hash in its file names), and a folder
+            # with nothing but an empty out/ is Cargo's own (new layout): both stay.
+            if not unit.has_files:
                 continue
             if unit.linked:
-                print(f"kept: {profile}/{unit.name}-{unit_hash} (contains a link)")
+                print(f"kept: {profile}/{unit.name} {unit_id[-16:]} (contains a link)")
                 continue
             unit.size = size_of([*unit.fingerprints, *unit.files], only_freed=True)
             unused.append((key, unit))
@@ -467,6 +510,10 @@ def delete(chosen: list[tuple[str, Unit, str]], state: dict[str, Any]) -> None:
         try:
             for path in unit.files:
                 remove(path)
+            if unit.folder:  # rmdir takes only empty folders
+                for empty in (unit.folder, unit.folder.parent):
+                    with contextlib.suppress(OSError):
+                        empty.rmdir()
             state["units"].pop(key, None)
         except OSError as error:
             print(f"left behind, could not delete: {error}")
