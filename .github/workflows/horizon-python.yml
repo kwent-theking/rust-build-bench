@@ -33,6 +33,7 @@ jobs:
         run: |
           cp -a ab-python/A ab-python/B
           cd ab-python/B
+          git update-index -q --refresh
           git apply --index ../../horizon/python-tests.diff
           git -c user.name=bench -c user.email=bench@localhost commit -q -m "perf(ci): faster Python tests"
           # As Horizon's job sets it up.
