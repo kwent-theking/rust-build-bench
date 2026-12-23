@@ -119,6 +119,13 @@ class Parts(Folder):
             self.assertEqual(args, ["--config", f'{expected}=["-Zthreads=8"]'])
             self.assertNotIn("RUSTFLAGS", env)
 
+    def test_flags_add_to_a_target_variable(self) -> None:
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-g"}):
+            self.assertEqual(buildbench.flag_place(self.project), "target.'cfg(all())'.rustflags")
+            with mock.patch.dict(os.environ, {"FAKE_CONFIG": '{"build.rustflags": ["-Dwarnings"]}'}), \
+                    self.assertRaises(SystemExit):
+                buildbench.flag_place(self.project)
+
     def test_flags_in_both_config_places_stop(self) -> None:
         config = {"target": {"x": {"rustflags": ["-g"]}}, "build.rustflags": ["-Dwarnings"]}
         with mock.patch.dict(os.environ, {"FAKE_CONFIG": json.dumps(config)}), self.assertRaises(SystemExit):

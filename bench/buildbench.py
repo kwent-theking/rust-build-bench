@@ -46,6 +46,7 @@ CLEAR_RAM_GAIN = 1.10
 LEAST_RAM_MB = 500  # below this the machine's own ups and downs decide
 EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
+TARGET_FLAGS = re.compile(r"CARGO_TARGET_\w+_RUSTFLAGS")
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 
 
@@ -117,7 +118,9 @@ def flag_place(project: Path) -> str:
         return "env"
     target, build = (ask(project, "-Zunstable-options", "config", "get", "--format", "json-value", key,
                          env={"RUSTC_BOOTSTRAP": "1"}) for key in ("target", "build.rustflags"))
-    if not target or '"rustflags"' not in target:
+    # Cargo does not list these variables in its config, but they count as the target's flags.
+    from_environment = any(TARGET_FLAGS.fullmatch(name) for name in os.environ)
+    if not from_environment and (not target or '"rustflags"' not in target):
         return "build.rustflags"
     if build:
         raise SystemExit("the project has flags both in build.rustflags and for a target: cargo would drop one of "
