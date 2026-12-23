@@ -8,6 +8,10 @@ on:
         description: Only profile the fixed generator, without timing or tests
         type: boolean
         default: false
+      daily_tests:
+        description: Only run the generator's daily tests, today and fixed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,6 +30,7 @@ defaults:
 
 jobs:
   generator:
+    if: ${{ !inputs.daily_tests }}
     name: mod API generator, slow against new
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -120,4 +125,4 @@ jobs:
         working-directory: project
         run: git apply ../horizon/generator.diff
       - working-directory: project
-        run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage
+        run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage ${{ inputs.daily_tests && '-- --ignored' || '' }}
