@@ -40,13 +40,13 @@ import ab
 sys.path.insert(0, str(ab.HERE.parent / "report"))
 from build_report import speedup  # noqa: E402
 
+TARGET_FLAGS = re.compile(r"CARGO_TARGET_\w+_RUSTFLAGS")
 CLEAR_GAIN = 1.02  # the low end of the 95 % range must be above this for a change to stay
 CLEAR_LOSS = 0.98
 CLEAR_RAM_GAIN = 1.10
 LEAST_RAM_MB = 500  # below this the machine's own ups and downs decide
 EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
-TARGET_FLAGS = re.compile(r"CARGO_TARGET_\w+_RUSTFLAGS")
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 
 
