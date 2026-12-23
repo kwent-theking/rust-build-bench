@@ -125,4 +125,6 @@ jobs:
         working-directory: project
         run: git apply ../horizon/generator.diff
       - working-directory: project
-        run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage ${{ inputs.daily_tests && '-- --ignored' || '' }}
+        env:
+          WHICH: ${{ inputs.daily_tests && '--ignored' || '' }}
+        run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage -- $WHICH
