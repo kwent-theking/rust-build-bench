@@ -135,7 +135,7 @@ index a1c19553..7f82a522 100644
          let name = path
              .file_name()
 diff --git a/crates/horizon-mod-api-gen/src/game_modules.rs b/crates/horizon-mod-api-gen/src/game_modules.rs
-index 1051717e..e3071323 100644
+index 1051717e..eae3133c 100644
 --- a/crates/horizon-mod-api-gen/src/game_modules.rs
 +++ b/crates/horizon-mod-api-gen/src/game_modules.rs
 @@ -1,6 +1,6 @@
@@ -146,10 +146,11 @@ index 1051717e..e3071323 100644
  
  pub(crate) const INCLUDE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/game_modules.rs\"));";
  
-@@ -109,6 +109,30 @@ pub(crate) fn parse(path: &Path, source: &str) -> Result<syn::File, String> {
+@@ -109,15 +109,118 @@ pub(crate) fn parse(path: &Path, source: &str) -> Result<syn::File, String> {
      syn::parse_file(&expand(path, source)?).map_err(|e| format!("{}: {e}", path.display()))
  }
  
+-/// [`parse`], for a module walk.
 +/// The sources one pass has parsed, by their text: a file rewritten between two reads has another
 +/// text and is parsed again, so nothing here goes stale.
 +#[derive(Default)]
@@ -174,11 +175,99 @@ index 1051717e..e3071323 100644
 +    }
 +}
 +
- /// [`parse`], for a module walk.
++/// [`parse`], for a module walk: a walk reads a file's inner attributes, its `mod` declarations
++/// and its `include!`s, so a file whose text holds none of them is answered without parsing it.
  pub(crate) fn parse_layout(path: &Path, source: &str) -> Result<syn::File, String> {
++    if !may_shape_the_walk(source) {
++        return Ok(syn::File {
++            shebang: None,
++            attrs: Vec::new(),
++            items: Vec::new(),
++        });
++    }
      parse(path, source)
+ }
+ 
++/// Whether `source` may hold an inner attribute, an `include!`, or a module other than a
++/// `#[cfg(test)]` one. A comment or a string that looks like one only costs a parse.
++fn may_shape_the_walk(source: &str) -> bool {
++    let after = |at: usize, word: &str| source[at + word.len()..].trim_start();
++    let word_starts = |at: usize| !source[..at].ends_with(is_ident_char);
++    source.contains("#!")
++        || source
++            .match_indices("include")
++            .any(|(at, word)| word_starts(at) && after(at, word).starts_with(['!', '/']))
++        || source.match_indices("mod").any(|(at, word)| {
++            word_starts(at) && names_a_module(after(at, word)) && !is_test_module(source, at)
++        })
++}
++
++fn is_ident_char(c: char) -> bool {
++    c == '_' || c.is_alphanumeric()
++}
++
++/// Whether `rest`, the text after a `mod`, goes on as a declaration (or with a comment that may
++/// hide one).
++fn names_a_module(rest: &str) -> bool {
++    let name = rest.strip_prefix("r#").unwrap_or(rest);
++    let end = name.trim_start_matches(is_ident_char);
++    rest.starts_with('/')
++        || (end.len() < name.len() && end.trim_start().starts_with([';', '{', '/']))
++}
++
++/// Whether the `mod` at `at` carries a `#[cfg(test)]` on a line of its own above it.
++fn is_test_module(source: &str, at: usize) -> bool {
++    let start = source[..at].rfind('\n').map_or(0, |end| end + 1);
++    let visibility = source[start..at].trim();
++    if !(visibility.is_empty() || visibility == "pub" || visibility == "pub(crate)") {
++        return false;
++    }
++    source[..start]
++        .lines()
++        .rev()
++        .map(str::trim)
++        .take_while(|line| line.starts_with("#[") && line.ends_with(']'))
++        .any(|line| line == "#[cfg(test)]")
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_walk_parses_only_files_that_may_declare_modules() {
++        for plain in [
++            "fn f() {}",
++            "struct Model; fn modify(modulus: u8) {} // the mod API's own",
++            "#[cfg(test)]\nmod tests { fn t() {} }",
++            "#[cfg(test)]\n#[path = \"t.rs\"]\nmod tests;",
++            "const T: &str = include_str!(\"a.txt\");",
++        ] {
++            assert!(!may_shape_the_walk(plain), "{plain}");
++        }
++        for declaring in [
++            "mod a;",
++            "pub(in crate::x) mod a { mod b; }",
++            "mod r#type;",
++            "mod /* c */ a;",
++            "mod a // c\n;",
++            "#[cfg(test)] mod t; mod a;",
++            "#[cfg(test)]\nmod t { fn f() {} }\nmod a;",
++            "#[cfg(test)]\nuse x;\nmod a;",
++            "#[cfg(unix)]\nmod a;",
++            "include!(\"a.rs\");",
++            "include !(\"a.rs\");",
++            "#![cfg(test)]\nfn f() {}",
++        ] {
++            assert!(may_shape_the_walk(declaring), "{declaring}");
++        }
++    }
++
+     #[test]
+     fn materialization_writes_a_plain_module_view_without_instrumentation() {
+         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
 diff --git a/crates/horizon-mod-api-gen/src/internals.rs b/crates/horizon-mod-api-gen/src/internals.rs
-index af8d9185..13886f7a 100644
+index 13200e18..c635df30 100644
 --- a/crates/horizon-mod-api-gen/src/internals.rs
 +++ b/crates/horizon-mod-api-gen/src/internals.rs
 @@ -1,12 +1,13 @@
@@ -221,61 +310,305 @@ index af8d9185..13886f7a 100644
      /// By path, kind and condition: a field and a method of one name are two entries, and so are
      /// two guarded alternatives of one item.
      entries: BTreeMap<EntryKey, Internal>,
-@@ -340,7 +348,6 @@ fn configuration(outer: &[String], attrs: &[syn::Attribute]) -> String {
+@@ -216,6 +224,19 @@ struct Pass {
+     /// lower-crate shape the wasm internals table walks (arismoko/horizon#589 W).
+     reaching: bool,
+     discovery: bool,
++    /// The list alone is wanted: no edit is kept, and files are read side by side.
++    listing: bool,
++    /// The name index, where an earlier step already read the game's crate into it.
++    shapes: Option<Shapes>,
++}
++
++/// The game's crate, by its library name.
++const GAME_CRATE: &str = "horizon_client";
++
++/// `items` in one run per reader.
++fn runs<T>(items: &[T]) -> Vec<&[T]> {
++    let length = items.len().div_ceil(crate::source::reader_count()).max(1);
++    items.chunks(length).collect()
+ }
+ 
+ /// Crates whose types are the mod API's own: their fields stay private in every build.
+@@ -223,7 +244,7 @@ const API_CRATES: &[&str] = &["mod_api"];
+ 
+ // Only test-only declarations are excluded. Other cfgs keep their spelling and visibility, and
+ // each entry records them: changing visibility doesn't select an OS or feature for the build.
+-use mod_source::modules::{conditions, test_only};
++use mod_source::modules::{ModuleFile, conditions, test_only};
+ 
+ /// The attributes a layout's signature keeps: which fields exist, and whether another crate may
+ /// build it.
+@@ -340,11 +361,13 @@ fn configuration(outer: &[String], attrs: &[syn::Attribute]) -> String {
      }
  }
  
 -#[derive(Clone)]
++/// A type's declaration, as its entry lists it.
  struct Definition {
      module: String,
-     cfg: Vec<String>,
-@@ -402,6 +409,7 @@ impl Scope {
- /// A source-level name index, not a compiler: macros and associated types remain opaque. Crates
- /// are loaded only when a signature reaches them; no visibility edits are made through this index.
- struct Shapes {
-+    parses: Rc<Parses>,
-     roots: BTreeMap<String, PathBuf>,
-     loaded: BTreeSet<String>,
-     scopes: BTreeMap<String, Scope>,
-@@ -409,7 +417,7 @@ struct Shapes {
+-    cfg: Vec<String>,
+-    item: Item,
++    kind: &'static str,
++    cfg: String,
++    signature: String,
++    uses: TypeUses,
  }
  
- impl Shapes {
+ #[derive(Default)]
+@@ -399,71 +422,37 @@ impl Scope {
+     }
+ }
+ 
+-/// A source-level name index, not a compiler: macros and associated types remain opaque. Crates
+-/// are loaded only when a signature reaches them; no visibility edits are made through this index.
+-struct Shapes {
+-    roots: BTreeMap<String, PathBuf>,
+-    loaded: BTreeSet<String>,
++/// What modules declare and import, as text.
++#[derive(Default)]
++struct Names {
+     scopes: BTreeMap<String, Scope>,
+     definitions: BTreeMap<String, Vec<Definition>>,
+ }
+ 
+-impl Shapes {
 -    fn new(root: &Path) -> Result<Self, String> {
-+    fn new(root: &Path, parses: Rc<Parses>) -> Result<Self, String> {
-         let mut roots = BTreeMap::new();
-         let crates = root.join("crates");
-         for package in fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
-@@ -439,6 +447,7 @@ impl Shapes {
-             roots.insert(name, lib);
+-        let mut roots = BTreeMap::new();
+-        let crates = root.join("crates");
+-        for package in fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
+-            let package = package
+-                .map_err(|e| format!("{}: {e}", crates.display()))?
+-                .path();
+-            let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
+-                continue;
+-            };
+-            if !name.starts_with("horizon-") || !package.join("Cargo.toml").is_file() {
+-                continue;
++impl Names {
++    /// The names one module file declares.
++    fn of(file: &ModuleFile, parsed: &syn::File) -> Self {
++        let mut names = Self::default();
++        names.items(&file.module, &file.cfg, &parsed.items);
++        names
++    }
++
++    /// Adds the names of a later file.
++    fn merge(&mut self, later: Self) {
++        for (module, scope) in later.scopes {
++            let known = self.scopes.entry(module).or_default();
++            known.names.extend(scope.names);
++            known.globs.extend(scope.globs);
++            for (name, paths) in scope.imports {
++                known.imports.entry(name).or_default().extend(paths);
+             }
+-            let (_, lib) = crate::source::crate_root(root, name)?;
+-            if !lib.is_file() {
+-                continue;
+-            }
+-            let manifest_path = package.join("Cargo.toml");
+-            let text = fs::read_to_string(&manifest_path)
+-                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+-            let manifest: toml::Value =
+-                toml::from_str(&text).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+-            let name = manifest
+-                .get("lib")
+-                .and_then(|lib| lib.get("name"))
+-                .and_then(toml::Value::as_str)
+-                .map_or_else(|| name.replace('-', "_"), str::to_owned);
+-            roots.insert(name, lib);
+-        }
+-        Ok(Self {
+-            roots,
+-            loaded: BTreeSet::new(),
+-            scopes: BTreeMap::new(),
+-            definitions: BTreeMap::new(),
+-        })
+-    }
+-
+-    fn load(&mut self, krate: &str) -> Result<(), String> {
+-        if self.loaded.contains(krate) {
+-            return Ok(());
          }
-         Ok(Self {
-+            parses,
-             roots,
-             loaded: BTreeSet::new(),
-             scopes: BTreeMap::new(),
-@@ -454,13 +463,17 @@ impl Shapes {
-             return Ok(());
-         };
-         let dir = lib.parent().expect("source parent");
+-        let Some(lib) = self.roots.get(krate) else {
+-            return Ok(());
+-        };
+-        let dir = lib.parent().expect("source parent");
 -        let files =
 -            crate::source::module_files(krate.to_owned(), lib.clone(), dir.to_owned(), false)?;
-+        let files = crate::source::shared_module_files(
-+            krate.to_owned(),
-+            lib.clone(),
-+            dir.to_owned(),
-+            &self.parses,
-+        )?;
-         self.loaded.insert(krate.to_owned());
-         for file in files {
-             let text = fs::read_to_string(&file.path)
-                 .map_err(|e| format!("{}: {e}", file.path.display()))?;
+-        self.loaded.insert(krate.to_owned());
+-        for file in files {
+-            let text = fs::read_to_string(&file.path)
+-                .map_err(|e| format!("{}: {e}", file.path.display()))?;
 -            let parsed = crate::game_modules::parse(&file.path, &text)?;
-+            let parsed = self.parses.parse(&file.path, &text)?;
-             self.items(&file.module, &file.cfg, &parsed.items);
+-            self.items(&file.module, &file.cfg, &parsed.items);
++        for (path, definitions) in later.definitions {
++            self.definitions
++                .entry(path)
++                .or_default()
++                .extend(definitions);
          }
-         Ok(())
-@@ -650,14 +663,14 @@ fn type_path(module: &str, ident: &syn::Ident, generics: &syn::Generics) -> Stri
+-        Ok(())
+     }
+ 
+     fn items(&mut self, module: &str, cfg: &[String], items: &[Item]) {
+@@ -524,14 +513,104 @@ impl Shapes {
+                 item,
+                 Item::Struct(_) | Item::Enum(_) | Item::Type(_) | Item::Trait(_)
+             ) {
++                let kind = match item {
++                    Item::Struct(_) => "struct",
++                    Item::Enum(_) => "enum",
++                    Item::Type(_) => "type",
++                    _ => "trait",
++                };
+                 self.definitions.entry(path).or_default().push(Definition {
+                     module: module.to_owned(),
+-                    cfg: cfg.to_vec(),
+-                    item: item.clone(),
++                    kind,
++                    cfg: configuration(cfg, attrs),
++                    signature: shape_signature(item)
++                        .expect("a type definition")
++                        .to_token_stream()
++                        .to_string(),
++                    uses: TypeUses::item(item),
+                 });
+             }
+         }
+     }
++}
++
++/// A source-level name index, not a compiler: macros and associated types remain opaque. Crates
++/// are loaded only when a signature reaches them; no visibility edits are made through this index.
++struct Shapes {
++    /// The pass's parsed files; without them, a crate's files are read side by side.
++    parses: Option<Rc<Parses>>,
++    roots: BTreeMap<String, PathBuf>,
++    loaded: BTreeSet<String>,
++    names: Names,
++}
++
++impl Shapes {
++    fn new(root: &Path, parses: Option<Rc<Parses>>) -> Result<Self, String> {
++        let mut roots = BTreeMap::new();
++        let crates = root.join("crates");
++        for package in fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
++            let package = package
++                .map_err(|e| format!("{}: {e}", crates.display()))?
++                .path();
++            let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
++                continue;
++            };
++            if !name.starts_with("horizon-") || !package.join("Cargo.toml").is_file() {
++                continue;
++            }
++            let (_, lib) = crate::source::crate_root(root, name)?;
++            if !lib.is_file() {
++                continue;
++            }
++            let manifest_path = package.join("Cargo.toml");
++            let text = fs::read_to_string(&manifest_path)
++                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
++            let manifest: toml::Value =
++                toml::from_str(&text).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
++            let name = manifest
++                .get("lib")
++                .and_then(|lib| lib.get("name"))
++                .and_then(toml::Value::as_str)
++                .map_or_else(|| name.replace('-', "_"), str::to_owned);
++            roots.insert(name, lib);
++        }
++        Ok(Self {
++            parses,
++            roots,
++            loaded: BTreeSet::new(),
++            names: Names::default(),
++        })
++    }
++
++    fn load(&mut self, krate: &str) -> Result<(), String> {
++        if self.loaded.contains(krate) {
++            return Ok(());
++        }
++        let Some(lib) = self.roots.get(krate) else {
++            return Ok(());
++        };
++        let dir = lib.parent().expect("source parent");
++        let (lib, dir) = (lib.clone(), dir.to_owned());
++        let Some(parses) = &self.parses else {
++            let files = crate::source::module_files(krate.to_owned(), lib, dir, false)?;
++            self.loaded.insert(krate.to_owned());
++            for names in crate::source::side_by_side(&files, |file| {
++                Ok(Names::of(file, &read_source(&file.path)?))
++            })? {
++                self.names.merge(names);
++            }
++            return Ok(());
++        };
++        let files = crate::source::shared_module_files(krate.to_owned(), lib, dir, parses)?;
++        self.loaded.insert(krate.to_owned());
++        for file in files {
++            let text = fs::read_to_string(&file.path)
++                .map_err(|e| format!("{}: {e}", file.path.display()))?;
++            let parsed = parses.parse(&file.path, &text)?;
++            self.names.items(&file.module, &file.cfg, &parsed.items);
++        }
++        Ok(())
++    }
+ 
+     fn resolve(
+         &mut self,
+@@ -571,6 +650,7 @@ impl Shapes {
+             _ => {}
+         }
+         if self
++            .names
+             .scopes
+             .get(module)
+             .is_some_and(|scope| scope.names.contains(first))
+@@ -578,6 +658,7 @@ impl Shapes {
+             return self.tail(&format!("{module}::{first}"), tail, seen);
+         }
+         let imports = self
++            .names
+             .scopes
+             .get(module)
+             .and_then(|scope| scope.imports.get(first))
+@@ -601,6 +682,7 @@ impl Shapes {
+             return self.tail(first, tail, seen);
+         }
+         let globs = self
++            .names
+             .scopes
+             .get(module)
+             .map(|scope| scope.globs.clone())
+@@ -629,9 +711,9 @@ impl Shapes {
+         if tail.is_empty() {
+             return Ok(BTreeMap::from([(base.to_owned(), false)]));
+         }
+-        if self.scopes.contains_key(base) {
++        if self.names.scopes.contains_key(base) {
+             self.resolve(base, &tail.join("::"), seen)
+-        } else if self.definitions.contains_key(base) {
++        } else if self.names.definitions.contains_key(base) {
+             Ok(BTreeMap::from([(
+                 format!("{base}::{}", tail.join("::")),
+                 false,
+@@ -642,6 +724,12 @@ impl Shapes {
+     }
+ }
+ 
++/// The file at `path`, parsed with the game's generated module lists expanded.
++fn read_source(path: &Path) -> Result<syn::File, String> {
++    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    crate::game_modules::parse(path, &text)
++}
++
+ fn type_path(module: &str, ident: &syn::Ident, generics: &syn::Generics) -> String {
+     let (_, arguments, _) = generics.split_for_impl();
+     let ty: syn::Type = syn::parse_quote!(#ident #arguments);
+@@ -650,14 +738,14 @@ fn type_path(module: &str, ident: &syn::Ident, generics: &syn::Generics) -> Stri
  
  impl Pass {
      fn load(&mut self, path: &Path) -> Result<usize, String> {
@@ -292,7 +625,7 @@ index af8d9185..13886f7a 100644
          let lines = std::iter::once(0)
              .chain(text.match_indices('\n').map(|(i, _)| i + 1))
              .collect();
-@@ -665,11 +678,12 @@ impl Pass {
+@@ -665,11 +753,15 @@ impl Pass {
          self.sources.push(Source {
              path: path.to_owned(),
              text,
@@ -303,10 +636,100 @@ index af8d9185..13886f7a 100644
              annotations: BTreeMap::new(),
          });
 +        self.indices.insert(path.to_owned(), index);
++        if self.listing {
++            return Ok(index);
++        }
          // A loaded staging unit may have widened fields or methods whose signatures
          // were not catalogued (layout-only traversal). Give its concrete type declarations the
          // same visibility, independently of whether their layouts can cross the ABI.
-@@ -1069,6 +1083,15 @@ impl Pass {
+@@ -754,6 +846,13 @@ impl Pass {
+         Ok(index)
+     }
+ 
++    /// Makes a declaration in `file` public, unless only the list is wanted.
++    fn publish(&mut self, file: usize, vis: &Visibility, start: Span, kind: &'static str) {
++        if !self.listing {
++            self.sources[file].public(vis, start, kind);
++        }
++    }
++
+     fn entry(
+         &mut self,
+         module: &str,
+@@ -768,6 +867,18 @@ impl Pass {
+         }
+         let cfg = configuration(&self.cfg, attrs);
+         let signature = tokens.to_token_stream().to_string();
++        self.record(module, path, kind, cfg, signature, uses);
++    }
++
++    fn record(
++        &mut self,
++        module: &str,
++        path: &str,
++        kind: &'static str,
++        cfg: String,
++        signature: String,
++        uses: TypeUses,
++    ) {
+         let hash = signature_hash(&signature);
+         let key = (path.to_owned(), kind, cfg.clone());
+         self.uses.insert(key.clone(), (module.to_owned(), uses));
+@@ -808,7 +919,7 @@ impl Pass {
+                     .ident
+                     .as_ref()
+                     .map_or_else(|| field.ty.span(), |ident| ident.span());
+-                self.sources[file].public(&field.vis, start, "field");
++                self.publish(file, &field.vis, start, "field");
+             }
+             if self.discovery {
+                 self.sources[file].annotate(
+@@ -859,7 +970,7 @@ impl Pass {
+                         &format!("{path}::{}", method.sig.ident),
+                     );
+                 }
+-                self.sources[file].public(&method.vis, method.sig.span(), "method");
++                self.publish(file, &method.vis, method.sig.span(), "method");
+                 let sig = &method.sig;
+                 self.entry(
+                     module,
+@@ -879,7 +990,7 @@ impl Pass {
+                         &format!("{path}::{}", value.ident),
+                     );
+                 }
+-                self.sources[file].public(&value.vis, value.const_token.span(), "const");
++                self.publish(file, &value.vis, value.const_token.span(), "const");
+                 let (ident, generics, ty) = (&value.ident, &value.generics, &value.ty);
+                 self.entry(
+                     module,
+@@ -899,7 +1010,7 @@ impl Pass {
+                         &format!("{path}::{}", value.ident),
+                     );
+                 }
+-                self.sources[file].public(&value.vis, value.type_token.span(), "type");
++                self.publish(file, &value.vis, value.type_token.span(), "type");
+                 let (ident, generics, ty) = (&value.ident, &value.generics, &value.ty);
+                 self.entry(
+                     module,
+@@ -932,7 +1043,7 @@ impl Pass {
+                 if self.discovery {
+                     self.sources[file].annotate(&value.attrs, value.span(), $kind, &path);
+                 }
+-                self.sources[file].public(&value.vis, $start, $kind);
++                self.publish(file, &value.vis, $start, $kind);
+                 self.entry(
+                     module,
+                     &path,
+@@ -954,7 +1065,7 @@ impl Pass {
+                         &format!("{module}::{}", value.sig.ident),
+                     );
+                 }
+-                self.sources[file].public(&value.vis, value.sig.span(), "fn");
++                self.publish(file, &value.vis, value.sig.span(), "fn");
+                 self.entry(
+                     module,
+                     &format!("{module}::{}", value.sig.ident),
+@@ -1069,6 +1180,15 @@ impl Pass {
          }
      }
  
@@ -322,9 +745,9 @@ index af8d9185..13886f7a 100644
      /// An explicit internals entry names an item. A replacement's body can use other items
      /// in the source module, so a marker passes the module path and widens it as a unit.
      fn lower(&mut self, root: &Path, path: &str, whole_module: bool) -> Result<(), String> {
-@@ -1076,33 +1099,34 @@ impl Pass {
+@@ -1076,32 +1196,33 @@ impl Pass {
          let parsed: syn::Path = syn::parse_str(path).map_err(|e| format!("invalid path: {e}"))?;
-         let mut segments = parsed.segments.iter();
+         let mut segments = parsed.segments.iter().peekable();
          let crate_name = segments.next().ok_or("empty path")?.ident.to_string();
 -        let (_, lib) = crate::source::crate_root(root, &crate_name)?;
 +        let lib = self.library(root, &crate_name)?;
@@ -338,8 +761,7 @@ index af8d9185..13886f7a 100644
 +        let mut tree = Rc::clone(&self.sources[file].parsed);
 +        let mut items: &[Item] = &tree.items;
          let mut module = crate_name;
-         let segments: Vec<_> = segments.collect();
-         for (index, segment) in segments.iter().enumerate() {
+         while let Some(segment) = segments.next() {
              let ident = &segment.ident;
              let child = items.iter().find_map(|item| match item {
                  Item::Mod(value) if value.ident == *ident && !test_only(&value.attrs) => {
@@ -353,7 +775,7 @@ index af8d9185..13886f7a 100644
 +            if let Some((item, child)) = child {
 +                self.item(file, &module, item, false);
                  module = format!("{module}::{ident}");
-                 if !whole_module && index + 1 == segments.len() {
+                 if !whole_module && segments.peek().is_none() {
                      return Ok(());
                  }
                  self.cfg.extend(conditions(&child.attrs));
@@ -363,7 +785,7 @@ index af8d9185..13886f7a 100644
                      dir = dir.join(ident.to_string());
                  } else {
                      let explicit = child.attrs.iter().find_map(|attr| match &attr.meta {
-@@ -1134,7 +1158,8 @@ impl Pass {
+@@ -1133,7 +1254,8 @@ impl Pass {
                          child_path.with_extension("")
                      };
                      file = self.load(&child_path)?;
@@ -373,16 +795,16 @@ index af8d9185..13886f7a 100644
                  }
                  continue;
              }
-@@ -1163,7 +1188,7 @@ impl Pass {
-             if rest.len() == 2 {
-                 let member_name = &rest[1].ident;
+@@ -1161,7 +1283,7 @@ impl Pass {
+             if segments.next().is_none() {
+                 let member_name = &member.ident;
                  let mut found = false;
 -                for item in &items {
 +                for item in items {
                      if let Item::Impl(block) = item
                          && block.trait_.is_none()
                          && !test_only(&block.attrs)
-@@ -1201,7 +1226,7 @@ impl Pass {
+@@ -1199,7 +1321,7 @@ impl Pass {
                      }
                  }
                  if found {
@@ -391,7 +813,7 @@ index af8d9185..13886f7a 100644
                          if matches!(item, Item::Struct(value) if value.ident == *ident)
                              || matches!(item, Item::Enum(value) if value.ident == *ident)
                              || matches!(item, Item::Union(value) if value.ident == *ident)
-@@ -1215,7 +1240,7 @@ impl Pass {
+@@ -1213,12 +1335,25 @@ impl Pass {
              return Err("item not found".into());
          }
          if whole_module {
@@ -400,7 +822,25 @@ index af8d9185..13886f7a 100644
          } else {
              Err("path names a crate, not an item".into())
          }
-@@ -1246,8 +1271,8 @@ impl Pass {
+     }
+ 
++    /// Widens the module of each marked function.
++    fn widen_marked(
++        &mut self,
++        root: &Path,
++        functions: &[&crate::replace::MarkedFunction],
++    ) -> Result<(), String> {
++        for function in functions {
++            self.lower(root, &function.module, true)
++                .map_err(|error| function.error(&error))?;
++        }
++        Ok(())
++    }
++
+     /// `items`, in `file`, with the fragments they `include!` by a literal path, which rustc
+     /// reads relative to the including file (`villager_brain.rs` with
+     /// `villager_brain/hostile_sensor.rs`): the fragment's items are the module's too.
+@@ -1244,8 +1379,8 @@ impl Pass {
                  }
              }
              let fragment = self.load(&path)?;
@@ -411,28 +851,55 @@ index af8d9185..13886f7a 100644
          }
          Ok(())
      }
-@@ -1266,7 +1291,7 @@ impl Pass {
+@@ -1264,13 +1399,15 @@ impl Pass {
          if marked_traits.peek().is_none() {
              return Ok(());
          }
 -        let mut shapes = Shapes::new(root)?;
-+        let mut shapes = Shapes::new(root, Rc::clone(&self.parses))?;
++        let mut shapes = self.name_index(root)?;
++        let mut only_known_crates = true;
          let mut declarations = BTreeMap::new();
          for (marker, trait_path) in marked_traits {
              let crate_name = marker.module.split("::").next().expect("a crate");
-@@ -1309,8 +1334,10 @@ impl Pass {
+             if !shapes.roots.contains_key(crate_name) {
+                 let (_, lib) = crate::source::crate_root(root, crate_name)?;
+                 shapes.roots.insert(crate_name.to_owned(), lib);
++                only_known_crates = false;
+             }
+             let (_, owner, _) = crate::patch::target_path(&marker.target)
+                 .and_then(|target| target.qualified)
+@@ -1292,6 +1429,9 @@ impl Pass {
+                 }
+             }
+         }
++        if self.listing && only_known_crates {
++            self.shapes = Some(shapes);
++        }
+         self.reaching = true;
+         for (path, marker) in declarations {
+             self.lower(root, &path, false)
+@@ -1306,9 +1446,19 @@ impl Pass {
+         Ok(())
      }
  
++    /// The name index an earlier step left, or a new one.
++    fn name_index(&mut self, root: &Path) -> Result<Shapes, String> {
++        match self.shapes.take() {
++            Some(shapes) => Ok(shapes),
++            None => Shapes::new(root, (!self.listing).then(|| Rc::clone(&self.parses))),
++        }
++    }
++
      fn shapes(&mut self, root: &Path) -> Result<(), String> {
 -        let mut shapes = Shapes::new(root)?;
-+        let mut shapes = Shapes::new(root, Rc::clone(&self.parses))?;
++        let mut shapes = self.name_index(root)?;
          let mut aliases = BTreeSet::new();
 +        // What each module's written paths name: a name resolves alike at every use.
 +        let mut resolutions: HashMap<(String, String), BTreeMap<String, bool>> = HashMap::new();
          while let Some((key, (module, uses))) = self.uses.pop_first() {
              for written in uses.paths {
                  if uses
-@@ -1320,16 +1347,22 @@ impl Pass {
+@@ -1318,68 +1468,49 @@ impl Pass {
                  {
                      continue;
                  }
@@ -454,33 +921,191 @@ index af8d9185..13886f7a 100644
                          entry.refs.insert(written.clone(), path.clone());
                      }
 -                    let Some(definitions) = shapes.definitions.get(&path).cloned() else {
-+                    let Some(definitions) = shapes.definitions.get(path) else {
++                    let Some(definitions) = shapes.names.definitions.get(path) else {
                          continue;
                      };
                      for definition in definitions {
-@@ -1349,7 +1382,7 @@ impl Pass {
-                                 self.cfg = definition.cfg.clone();
-                                 self.entry(
-                                     &definition.module,
+-                        let (kind, attrs) = match &definition.item {
+-                            Item::Struct(value) => ("struct", &value.attrs),
+-                            Item::Enum(value) => ("enum", &value.attrs),
+-                            Item::Type(value) => ("type", &value.attrs),
+-                            Item::Trait(value) => ("trait", &value.attrs),
+-                            _ => unreachable!("type definition"),
+-                        };
+-                        let cfg = configuration(&definition.cfg, attrs);
+-                        let key = (path.clone(), kind, cfg);
+-                        if kind == "type" {
+-                            // Native source records expand local aliases rather than naming
+-                            // a private alias from another extension-impl module.
+-                            if !self.entries.contains_key(&key) {
+-                                self.cfg = definition.cfg.clone();
+-                                self.entry(
+-                                    &definition.module,
 -                                    &path,
-+                                    path,
-                                     kind,
-                                     attrs,
-                                     shape_signature(&definition.item).expect("alias shape"),
-@@ -1368,10 +1401,10 @@ impl Pass {
-                         } else if !path.starts_with("horizon_client::")
-                             && !self.entries.contains_key(&key)
-                         {
+-                                    kind,
+-                                    attrs,
+-                                    shape_signature(&definition.item).expect("alias shape"),
+-                                    TypeUses::item(&definition.item),
+-                                );
+-                                self.entries
+-                                    .get_mut(&key)
+-                                    .expect("inserted alias")
+-                                    .shape_only = true;
+-                            }
+-                            if aliases.insert(key.clone()) {
+-                                self.uses.entry(key).or_insert_with(|| {
+-                                    (definition.module.clone(), TypeUses::item(&definition.item))
+-                                });
+-                            }
+-                        } else if !path.starts_with("horizon_client::")
+-                            && !self.entries.contains_key(&key)
+-                        {
 -                            self.cfg = definition.cfg;
-+                            self.cfg = definition.cfg.clone();
-                             self.entry(
+-                            self.entry(
++                        let kind = definition.kind;
++                        let key = (path.clone(), kind, definition.cfg.clone());
++                        // Native source records expand local aliases rather than naming
++                        // a private alias from another extension-impl module.
++                        let listed = kind == "type" || !path.starts_with("horizon_client::");
++                        if listed && !self.entries.contains_key(&key) {
++                            self.record(
                                  &definition.module,
 -                                &path,
 +                                path,
                                  kind,
-                                 attrs,
-                                 shape_signature(&definition.item).expect("shape"),
-@@ -1459,7 +1492,7 @@ impl Pass {
+-                                attrs,
+-                                shape_signature(&definition.item).expect("shape"),
+-                                TypeUses::item(&definition.item),
++                                definition.cfg.clone(),
++                                definition.signature.clone(),
++                                definition.uses.clone(),
+                             );
+                             self.entries
+                                 .get_mut(&key)
+                                 .expect("inserted shape")
+                                 .shape_only = true;
+                         }
++                        if kind == "type" && aliases.insert(key.clone()) {
++                            self.uses.entry(key).or_insert_with(|| {
++                                (definition.module.clone(), definition.uses.clone())
++                            });
++                        }
+                     }
+                 }
+             }
+@@ -1412,12 +1543,15 @@ impl Pass {
+             .filter(|(_, dep)| dep.get("optional").and_then(toml::Value::as_bool) != Some(true))
+             .map(|(name, _)| name.replace('-', "_"))
+             .collect();
++        let unwalkable = self.unwalkable(root, &reached, &dependencies)?;
+         self.reaching = true;
+         for path in reached {
+             let krate = path.split("::").next().expect("shape path");
+             let reason = if !dependencies.contains(krate) {
+                 Some("not an unconditional game dependency")
+-            } else if self.lower(root, &path, false).is_err() {
++            } else if unwalkable.contains(&path)
++                || (!self.listing && self.lower(root, &path, false).is_err())
++            {
+                 // A declaration can be discovered through a re-export that lower() cannot
+                 // walk. Keep its metadata, but never emit code against an unproven layout.
+                 Some("shape module walk failed")
+@@ -1434,6 +1568,94 @@ impl Pass {
+         Ok(())
+     }
+ 
++    /// For a list, the `reached` shapes of `dependencies` whose module walk fails, looked up side
++    /// by side. Widening walks them itself, for the edits.
++    fn unwalkable(
++        &self,
++        root: &Path,
++        reached: &[String],
++        dependencies: &BTreeSet<String>,
++    ) -> Result<BTreeSet<String>, String> {
++        if !self.listing {
++            return Ok(BTreeSet::new());
++        }
++        let reached: Vec<&String> = reached
++            .iter()
++            .filter(|path| dependencies.contains(path.split("::").next().unwrap_or_default()))
++            .collect();
++        // Neighbours share their files, so each reader takes one run of them.
++        let failed = crate::source::side_by_side(&runs(&reached), |paths| {
++            let mut pass = Pass {
++                listing: true,
++                reaching: true,
++                ..Pass::default()
++            };
++            Ok(paths
++                .iter()
++                .filter(|path| pass.lower(root, path, false).is_err())
++                .map(|path| (*path).clone())
++                .collect::<Vec<_>>())
++        })?;
++        Ok(failed.into_iter().flatten().collect())
++    }
++
++    /// Lists the game's own items, and reads the names of the game's crate from the same trees.
++    fn list_game(&mut self, root: &Path, game: &[ModuleFile]) -> Result<(), String> {
++        let mut shapes = Shapes::new(root, None)?;
++        let client = match shapes.roots.get(GAME_CRATE) {
++            Some(lib) => crate::source::module_files(
++                GAME_CRATE.to_owned(),
++                lib.clone(),
++                lib.parent().expect("source parent").to_owned(),
++                false,
++            )?,
++            None => Vec::new(),
++        };
++        let mut jobs: Vec<(Option<&ModuleFile>, Option<&ModuleFile>)> =
++            game.iter().map(|file| (Some(file), None)).collect();
++        let listed: HashMap<&Path, usize> = game
++            .iter()
++            .enumerate()
++            .map(|(job, file)| (file.path.as_path(), job))
++            .collect();
++        for file in &client {
++            match listed.get(file.path.as_path()) {
++                Some(&job) if jobs[job].1.is_none() => jobs[job].1 = Some(file),
++                _ => jobs.push((None, Some(file))),
++            }
++        }
++        let read = crate::source::side_by_side(&jobs, |&(listed, named)| {
++            let file = listed.or(named).expect("a job has a file");
++            let parsed = read_source(&file.path)?;
++            let mut pass = Pass {
++                listing: true,
++                ..Pass::default()
++            };
++            if let Some(file) = listed {
++                pass.cfg = file.cfg.clone();
++                pass.items(0, &file.module, &parsed.items);
++            }
++            let names = named.map(|file| (file.path.clone(), Names::of(file, &parsed)));
++            Ok((pass.entries, pass.uses, names))
++        })?;
++        let mut names = Vec::new();
++        for (entries, uses, named) in read {
++            self.entries.extend(entries);
++            self.uses.extend(uses);
++            names.extend(named);
++        }
++        // As the crate's own walk orders them.
++        names.sort_by(|(a, _), (b, _)| a.cmp(b));
++        for (_, named) in names {
++            shapes.names.merge(named);
++        }
++        if !client.is_empty() {
++            shapes.loaded.insert(GAME_CRATE.to_owned());
++        }
++        self.shapes = Some(shapes);
++        Ok(())
++    }
++
+     fn finish(self) -> Result<Widened, String> {
+         let mut widened = Widened {
+             entries: self.entries.into_values().collect(),
+@@ -1457,7 +1679,7 @@ impl Pass {
  
  /// Apply the same internals visibility edits to a build-generated game source unit.
  pub(crate) fn widen_generated(path: &Path, text: String) -> Result<String, String> {
@@ -489,7 +1114,7 @@ index af8d9185..13886f7a 100644
      let lines = std::iter::once(0)
          .chain(text.match_indices('\n').map(|(i, _)| i + 1))
          .collect();
-@@ -1468,7 +1501,7 @@ pub(crate) fn widen_generated(path: &Path, text: String) -> Result<String, Strin
+@@ -1466,7 +1688,7 @@ pub(crate) fn widen_generated(path: &Path, text: String) -> Result<String, Strin
          path: path.to_owned(),
          text,
          lines,
@@ -498,60 +1123,189 @@ index af8d9185..13886f7a 100644
          edits: BTreeMap::new(),
          annotations: BTreeMap::new(),
      });
-@@ -1532,21 +1565,22 @@ fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pas
+@@ -1494,7 +1716,11 @@ pub fn discover(root: &Path) -> Result<Widened, String> {
+ pub fn catalog(root: &Path) -> Result<Vec<Internal>, String> {
+     let path = root.join("crates/horizon-mod-api-gen/internals.txt");
+     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+-    Ok(collect(root, &[("internals.txt", text)], false)?
++    let pass = Pass {
++        listing: true,
++        ..Pass::default()
++    };
++    Ok(collect(root, &[("internals.txt", text)], pass)?
+         .entries
+         .into_values()
+         .collect())
+@@ -1521,30 +1747,39 @@ fn widen_with(root: &Path, lists: &[(&str, String)]) -> Result<Widened, String>
+ }
+ 
+ fn widen_mode(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Widened, String> {
+-    collect(root, lists, discovery)?.finish()
+-}
+-
+-fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pass, String> {
+-    let mut pass = Pass {
++    let pass = Pass {
+         discovery,
          ..Pass::default()
      };
++    collect(root, lists, pass)?.finish()
++}
++
++fn collect(root: &Path, lists: &[(&str, String)], mut pass: Pass) -> Result<Pass, String> {
      let src = root.join("crates/horizon-client/src");
 -    for source in crate::source::game_files(&src, false)?
--        .into_iter()
++    let entry = ModuleFile {
++        module: "horizon_client::entry".into(),
++        path: src.join("entry.rs"),
++        cfg: Vec::new(),
++    };
++    if pass.listing {
++        let mut game = crate::source::game_files(&src, false)?;
++        game.push(entry);
++        pass.list_game(root, &game)?;
++    } else {
++        for source in crate::source::shared_module_files(
++            "horizon_client::game".to_owned(),
++            src.join("game.rs"),
++            src.join("game"),
++            &pass.parses,
++        )?
+         .into_iter()
 -        .chain(std::iter::once(mod_source::modules::ModuleFile {
 -            module: "horizon_client::entry".into(),
 -            path: src.join("entry.rs"),
 -            cfg: Vec::new(),
 -        }))
 -    {
-+    for source in crate::source::shared_module_files(
-+        "horizon_client::game".to_owned(),
-+        src.join("game.rs"),
-+        src.join("game"),
-+        &pass.parses,
-+    )?
-+    .into_iter()
-+    .chain(std::iter::once(mod_source::modules::ModuleFile {
-+        module: "horizon_client::entry".into(),
-+        path: src.join("entry.rs"),
-+        cfg: Vec::new(),
-+    })) {
-         let file = pass.load(&source.path)?;
-         pass.cfg = source.cfg;
+-        let file = pass.load(&source.path)?;
+-        pass.cfg = source.cfg;
 -        pass.items(
 -            file,
 -            &source.module,
 -            &pass.sources[file].parsed.items.clone(),
 -        );
-+        let parsed = Rc::clone(&pass.sources[file].parsed);
-+        pass.items(file, &source.module, &parsed.items);
++        .chain(std::iter::once(entry))
++        {
++            let file = pass.load(&source.path)?;
++            pass.cfg = source.cfg;
++            let parsed = Rc::clone(&pass.sources[file].parsed);
++            pass.items(file, &source.module, &parsed.items);
++        }
      }
      pass.cfg.clear();
      for (name, list) in lists {
-@@ -1559,7 +1593,11 @@ fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pas
+@@ -1557,9 +1792,25 @@ fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pas
          }
      }
      let marked = crate::replace::marked(root)?;
 -    for function in &marked {
+-        pass.lower(root, &function.module, true)
+-            .map_err(|error| function.error(&error))?;
 +    // Sorted by module, so the functions of one module are neighbours: it is widened once for all.
-+    for function in marked
++    let modules: Vec<_> = marked
 +        .chunk_by(|a, b| a.module == b.module)
 +        .filter_map(|functions| functions.first())
-+    {
-         pass.lower(root, &function.module, true)
-             .map_err(|error| function.error(&error))?;
++        .collect();
++    if pass.listing {
++        for (entries, uses) in crate::source::side_by_side(&runs(&modules), |functions| {
++            let mut pass = Pass {
++                listing: true,
++                ..Pass::default()
++            };
++            pass.widen_marked(root, functions)?;
++            Ok((pass.entries, pass.uses))
++        })? {
++            pass.entries.extend(entries);
++            pass.uses.extend(uses);
++        }
++    } else {
++        pass.widen_marked(root, &modules)?;
      }
+     pass.widen_trait_declarations(root, &marked)?;
+     pass.shapes(root)?;
+@@ -2207,6 +2458,25 @@ union Value { #[cfg(windows)] windows: u32, #[cfg(test)] test_field: u32 }
+         }
+     }
+ 
++    #[test]
++    fn a_list_read_side_by_side_is_the_one_staging_makes() {
++        let fixture = shapes_fixture(
++            "mod feature; use horizon_items::ItemStack; type Held = ItemStack; struct Game { held: Held, #[cfg(unix)] raw: ItemStack }",
++        );
++        fixture.put(
++            "crates/horizon-client/src/game/feature.rs",
++            "use super::Game; impl Game { fn act(&self) { helper() } }\nfn helper() {}\n#[cfg(test)]\nmod tests { fn hidden() {} }\n",
++        );
++        fixture.put(
++            "crates/horizon-mod-api-gen/internals.txt",
++            "horizon_items::kinds::Kind\n",
++        );
++        let listed = catalog(&fixture.0).unwrap();
++        assert!(listed.iter().any(|entry| entry.shape_only));
++        assert!(!listed.iter().any(|entry| entry.path.contains("hidden")));
++        assert_eq!(listed, widen(&fixture.0).unwrap().entries);
++    }
++
+     #[test]
+     fn an_unwalkable_shape_stays_opaque_instead_of_failing_staging() {
+         let fixture = shapes_fixture("");
+diff --git a/crates/horizon-mod-api-gen/src/replace.rs b/crates/horizon-mod-api-gen/src/replace.rs
+index 0be197a8..1d287cc6 100644
+--- a/crates/horizon-mod-api-gen/src/replace.rs
++++ b/crates/horizon-mod-api-gen/src/replace.rs
+@@ -894,10 +894,10 @@ pub(crate) fn marked(root: &Path) -> Result<Vec<MarkedFunction>, String> {
+         }
+         Ok(())
+     }
+-    let mut out = Vec::new();
++    let mut files = Vec::new();
+     let crates = root.join("crates");
+     if !crates.exists() {
+-        return Ok(out);
++        return Ok(Vec::new());
+     }
+     for entry in fs::read_dir(&crates).map_err(|e| e.to_string())? {
+         let package = entry.map_err(|e| e.to_string())?.path();
+@@ -926,22 +926,25 @@ pub(crate) fn marked(root: &Path) -> Result<Vec<MarkedFunction>, String> {
+         if !lib.exists() {
+             continue;
+         }
+-        for file in source::module_files(
++        files.extend(source::module_files(
+             name.clone(),
+             lib.clone(),
+             lib.parent().unwrap().to_owned(),
+             true,
+-        )? {
+-            let text = fs::read_to_string(&file.path).map_err(|e| e.to_string())?;
+-            if !text.contains("replaceable") {
+-                continue;
+-            }
++        )?);
++    }
++    let marked = source::side_by_side(&files, |file| {
++        let mut found = Vec::new();
++        let text = fs::read_to_string(&file.path).map_err(|e| e.to_string())?;
++        if text.contains("replaceable") {
+             // What a file marks follows from its text and module path alone.
+             let parsed =
+                 syn::parse_file(&text).map_err(|e| format!("{}: {e}", file.path.display()))?;
+-            scan(&file.module, &parsed.items, &mut out)?;
++            scan(&file.module, &parsed.items, &mut found)?;
+         }
+-    }
++        Ok(found)
++    })?;
++    let mut out: Vec<_> = marked.into_iter().flatten().collect();
+     out.sort();
+     out.dedup();
+     Ok(out)
 diff --git a/crates/horizon-mod-api-gen/src/source.rs b/crates/horizon-mod-api-gen/src/source.rs
-index bccad030..ab04f4e3 100644
+index bccad030..b60a84b2 100644
 --- a/crates/horizon-mod-api-gen/src/source.rs
 +++ b/crates/horizon-mod-api-gen/src/source.rs
-@@ -2,6 +2,7 @@
+@@ -2,11 +2,13 @@
  //! and the `cfg`s they are compiled under, following `mod` declarations, `#[path]`s and inline
  //! modules.
  
@@ -559,7 +1313,13 @@ index bccad030..ab04f4e3 100644
  use mod_source::modules::{ModuleFile, walk_module_files};
  use quote::ToTokens;
  use std::{
-@@ -30,6 +31,19 @@ pub(crate) fn module_files(
+     fs,
+     path::{Path, PathBuf},
++    sync::atomic::{AtomicUsize, Ordering},
+ };
+ use syn::Type;
+ 
+@@ -30,6 +32,68 @@ pub(crate) fn module_files(
      Ok(files)
  }
  
@@ -576,9 +1336,80 @@ index bccad030..ab04f4e3 100644
 +    })
 +}
 +
++/// Sources nest deep, so a thread that parses them gets a deep stack.
++const READER_STACK: usize = 64 << 20;
++
++/// `read` of every item, in their order, on every core. A thread drops each syntax tree and its
++/// spans before the next item, so what `read` returns holds text, never spans. Of several errors,
++/// the first item's is returned, as a plain loop would.
++pub(crate) fn side_by_side<I: Sync, T: Send>(
++    items: &[I],
++    read: impl Fn(&I) -> Result<T, String> + Sync,
++) -> Result<Vec<T>, String> {
++    let next = AtomicUsize::new(0);
++    let worker = || {
++        let mut done = Vec::new();
++        loop {
++            let at = next.fetch_add(1, Ordering::Relaxed);
++            let Some(item) = items.get(at) else {
++                return done;
++            };
++            done.push((at, read(item)));
++            proc_macro2::extra::invalidate_current_thread_spans();
++        }
++    };
++    let mut done = std::thread::scope(|scope| {
++        let threads = (0..reader_count().min(items.len()))
++            .map(|_| {
++                std::thread::Builder::new()
++                    .stack_size(READER_STACK)
++                    .spawn_scoped(scope, worker)
++                    .map_err(|e| format!("a source reader: {e}"))
++            })
++            .collect::<Result<Vec<_>, _>>()?;
++        let mut done = Vec::with_capacity(items.len());
++        for thread in threads {
++            match thread.join() {
++                Ok(read) => done.extend(read),
++                Err(panic) => std::panic::resume_unwind(panic),
++            }
++        }
++        Ok::<_, String>(done)
++    })?;
++    done.sort_unstable_by_key(|(at, _)| *at);
++    done.into_iter().map(|(_, result)| result).collect()
++}
++
++/// How many files [`side_by_side`] reads at once.
++pub(crate) fn reader_count() -> usize {
++    std::thread::available_parallelism().map_or(1, usize::from)
++}
++
  /// The files of `horizon_client::game`; see [`module_files`] for `every_build`.
  pub(crate) fn game_files(src: &Path, every_build: bool) -> Result<Vec<ModuleFile>, String> {
      module_files(
+@@ -100,6 +164,21 @@ pub(crate) fn marker<'a>(attrs: &'a [syn::Attribute], name: &str) -> Option<&'a
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn side_by_side_keeps_the_order_and_returns_the_first_error() {
++        let items: Vec<usize> = (0..200).collect();
++        assert_eq!(
++            side_by_side(&items, |item| Ok(item * 2)).unwrap(),
++            items.iter().map(|item| item * 2).collect::<Vec<_>>()
++        );
++        let error = side_by_side(&items, |item| match item {
++            7 | 150 => Err(format!("item {item}")),
++            _ => Ok(()),
++        });
++        assert_eq!(error.unwrap_err(), "item 7");
++        assert!(side_by_side(&[] as &[u8], |_| Ok(())).unwrap().is_empty());
++    }
++
+     /// A module whose file each target names with `cfg_attr(…, path = …)` is read from each
+     /// target's file under its condition; it has no default file, and none is needed.
+     #[test]
 diff --git a/crates/horizon-mod-source/src/modules.rs b/crates/horizon-mod-source/src/modules.rs
 index 68dc6324..a49b5ea9 100644
 --- a/crates/horizon-mod-source/src/modules.rs

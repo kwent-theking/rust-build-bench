@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HORIZON: f66d00dd91300a0affb8a47c1163c0ded288d744
+  HORIZON: 43bfa33e557b638056b6462a778194a79cb4a516
   RUSTUP_TOOLCHAIN: 1.99.1
 
 defaults:
@@ -75,8 +75,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf record -q -F 199 -g -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" "$PWD/project" > /dev/null
-          report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200; }
+          perf record -q -F 99 --call-graph dwarf,16384 -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" "$PWD/project" > /dev/null
+          report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio --no-inline -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200; }
           {
             echo "== steps (thread names)"; report --no-children --sort comm | head -12
             echo "== own time"; report --no-children --sort symbol | head -40
