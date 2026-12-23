@@ -25,7 +25,7 @@ def main() -> None:
                 if step.get("uses", "").startswith("actions/checkout@"):
                     assert step["with"]["persist-credentials"] is False
     watched = flows["report.yml"][True]["workflow_run"]["workflows"]
-    watched += ["horizon-profile", "cache-manager"]  # these measure no A against B
+    watched += ["horizon-profile", "cache-manager", "tests"]  # these measure no A against B
     assert {f"{name}.yml" for name in watched} >= set(flows) - {"report.yml"}
     options = flows["bench.yml"][True]["workflow_dispatch"]["inputs"]["project"]["options"]
     assert options == [p["name"] for p in projects] + ["all but horizon"]
