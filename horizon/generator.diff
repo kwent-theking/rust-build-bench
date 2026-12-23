@@ -267,7 +267,7 @@ index 1051717e..eae3133c 100644
      fn materialization_writes_a_plain_module_view_without_instrumentation() {
          let root = Path::new(env!("CARGO_MANIFEST_DIR"))
 diff --git a/crates/horizon-mod-api-gen/src/internals.rs b/crates/horizon-mod-api-gen/src/internals.rs
-index 13200e18..c635df30 100644
+index 13200e18..b52d53b5 100644
 --- a/crates/horizon-mod-api-gen/src/internals.rs
 +++ b/crates/horizon-mod-api-gen/src/internals.rs
 @@ -1,12 +1,13 @@
@@ -1195,7 +1195,7 @@ index 13200e18..c635df30 100644
      }
      pass.cfg.clear();
      for (name, list) in lists {
-@@ -1557,9 +1792,25 @@ fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pas
+@@ -1557,13 +1792,29 @@ fn collect(root: &Path, lists: &[(&str, String)], discovery: bool) -> Result<Pas
          }
      }
      let marked = crate::replace::marked(root)?;
@@ -1224,6 +1224,11 @@ index 13200e18..c635df30 100644
      }
      pass.widen_trait_declarations(root, &marked)?;
      pass.shapes(root)?;
+-    if discovery {
++    if pass.discovery {
+         let crates: BTreeSet<_> = pass
+             .entries
+             .values()
 @@ -2207,6 +2458,25 @@ union Value { #[cfg(windows)] windows: u32, #[cfg(test)] test_field: u32 }
          }
      }
