@@ -34,6 +34,7 @@ UNIT_FOLDERS = (".fingerprint", "deps", "build", "examples")
 FLAG_VARIABLES = re.compile(r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_\w+|CARGO_PROFILE_\w+|CARGO_TARGET_\w+_RUSTFLAGS")
 UNIT_HASH = re.compile(r"-([0-9a-f]{16})(?=\.|$)")
 HEX_NAME = re.compile(r"[0-9a-f]{16}")
+GLOBAL_OPTIONS_WITH_VALUE = {"--config", "--color", "-Z", "-C"}  # those that may stand before the subcommand
 MESSAGES = {"compiler-artifact", "compiler-message", "build-script-executed", "build-finished"}
 BUSY = 3
 DAY = 86400
@@ -158,6 +159,16 @@ def option(args: list[str], name: str) -> str | None:
     return value
 
 
+def with_messages(args: list[str]) -> list[str]:
+    """The arguments with the message format right after the subcommand.
+
+    Further on it could be taken for an argument of the program: `cargo run hello` passes on all that follows `hello`."""
+    position = 0
+    while position < len(args) and args[position].startswith(("+", "-")):
+        position += 2 if args[position] in GLOBAL_OPTIONS_WITH_VALUE else 1
+    return [*args[:position + 1], "--message-format=json-render-diagnostics", *args[position + 1:]]
+
+
 def package(spec: str) -> tuple[str, str]:
     """Name and version from a package id such as `registry+URL#name@1.0.0` or `path+file:///dir/name#1.0.0`."""
     source, _, fragment = spec.rpartition("#")
@@ -255,11 +266,9 @@ def used_files(target: Path, messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 def build(command: list[str]) -> tuple[int, list[dict[str, Any]]]:
     """Run Cargo, keeping its JSON messages and passing everything else through byte for byte."""
-    split = command.index("--") if "--" in command else len(command)
-    full = [*command[:split], "--message-format=json-render-diagnostics", *command[split:]]
     messages: list[dict[str, Any]] = []
     sys.stdout.flush()
-    with subprocess.Popen(full, stdout=subprocess.PIPE) as process:
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
         assert process.stdout
         for line in process.stdout:
             message = None
@@ -288,7 +297,7 @@ def record(command: list[str]) -> int:
     if option(args, "--message-format") is not None:
         raise Refused("record sets --message-format itself")
     cargo = program("cargo") if command[0] == "cargo" else [command[0]]
-    status, messages = build([*cargo, *args])
+    status, messages = build([*cargo, *with_messages(args)])
     if status:
         return status
     try:

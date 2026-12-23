@@ -133,6 +133,14 @@ class Record(Folder):
         self.assertIn("fake", found["rustc"])
         self.assertEqual(len(found["lock"]), 64)
 
+    def test_the_message_format_never_reaches_the_program(self) -> None:
+        added = "--message-format=json-render-diagnostics"
+        for args, expected in ((("run", "hello"), ["run", added, "hello"]),
+                               (("+nightly", "--config", "a=1", "-v", "run", "-q", "hello"),
+                                ["+nightly", "--config", "a=1", "-v", "run", added, "-q", "hello"])):
+            self.record(artifact("itoa", "1.0.0", self.unit("itoa", OLD)), args=args)
+            self.assertEqual(json.loads((self.folder / "args").read_text()), expected)
+
     def test_a_failed_build_is_not_recorded_and_keeps_its_exit_code(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_STATUS": "101"}):
             status, _ = self.record(artifact("itoa", "1.0.0", self.unit("itoa", OLD)))
