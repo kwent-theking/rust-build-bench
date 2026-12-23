@@ -125,6 +125,31 @@ class Parts(Folder):
             buildbench.flag_place(self.project)
 
 
+class Experiment(Folder):
+    def experiment(self, a: str, b: str, same: list[str]) -> tuple[int, str]:
+        """Run ab.py once per side; each side's Python code finds its work folder in sys.argv[1]."""
+        sides = {side: {"run": ["{python}", "-c", code, "{work}"]} for side, code in (("A", a), ("B", b))}
+        plan = {"id": "x", "title": "x", "part": "x", "change": "x", "states": {"warm": {}}, "same": same, "sides": sides}
+        (self.folder / "x.json").write_text(json.dumps(plan), encoding="utf-8")
+        line = ["ab.py", str(self.folder / "x.json"), "--repo", str(self.project), "--runs", "1",
+                "--results", str(self.results), "--work", str(self.folder / "work")]
+        said = io.StringIO()
+        with mock.patch.object(sys, "argv", line), contextlib.redirect_stdout(said):
+            return ab.main(), said.getvalue().splitlines()[-1]
+
+    def test_says_only_what_was_compared(self) -> None:
+        def write(text: str) -> str:
+            return f"import sys; open(sys.argv[1] + '/out', 'w').write('{text}')"
+
+        same = ["{work}/out"]
+        self.assertEqual(self.experiment("print(1)", "print(2)", []), (0, "0 failed; outputs not compared"))
+        self.assertEqual(self.experiment(write("a"), write("a"), same), (0, "0 failed; outputs identical on every run"))
+        self.assertEqual(self.experiment(write("a"), write("b"), same), (1, "0 failed; 2 different outputs"))
+        self.assertEqual(self.experiment(write("a"), "raise SystemExit(1)", same),
+                         (1, "1 failed; outputs identical on every run that worked"))
+        self.assertEqual(self.experiment(*["raise SystemExit(1)"] * 2, same), (1, "2 failed; outputs not compared"))
+
+
 class Runs(Folder):
     def test_keeps_the_helpful_change_and_drops_the_harmful_one(self) -> None:
         status, _ = self.bench("--only", "no-incremental,parallel-front-end")
