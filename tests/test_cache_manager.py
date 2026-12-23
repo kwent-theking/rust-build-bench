@@ -233,7 +233,7 @@ class Clean(Folder):
         self.unit("older", OLD, age_days=3)
         self.unit("newer", APP, age_days=1)
         self.record(artifact("used", "1.0.0", used))
-        total = keeper.size_of([self.target])
+        total = keeper.size_of(info for _, info in keeper.walk(self.target))
         self.clean("--apply", "--max-gb", str((total - 100) / keeper.GIB))
         self.assertEqual(self.left(OLD), [])
         self.assertTrue(self.left(APP))
