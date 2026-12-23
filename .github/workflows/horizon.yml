@@ -127,5 +127,6 @@ jobs:
         run: git apply ../horizon/generator.diff
       - working-directory: project
         env:
-          WHICH: ${{ inputs.daily_tests && '--ignored' || '' }}
+          # write_patch_crate is a tool to run by hand, not a test: it needs variables that only its user can set.
+          WHICH: ${{ inputs.daily_tests && '--ignored --skip write_patch_crate' || '' }}
         run: cargo test --locked --no-fail-fast -p horizon-mod-api-gen -p horizon-mod-source -p horizon-stage -- $WHICH
