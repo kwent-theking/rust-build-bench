@@ -76,11 +76,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           perf record -q -F 99 --call-graph dwarf,16384 -o "$RUNNER_TEMP/perf.data" bench/bin/generator-B "$RUNNER_TEMP/profiled" "$PWD/project" > /dev/null
-          report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio --no-inline -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200; }
+          report() { perf report -i "$RUNNER_TEMP/perf.data" --stdio --no-inline -g none "$@" 2>/dev/null | grep -vE '^(#|$)' | cut -c1-200 > "$RUNNER_TEMP/report.txt" || true; }
           {
-            echo "== steps (thread names)"; report --no-children --sort comm | head -12
-            echo "== own time"; report --no-children --sort symbol | head -40
-            echo "== with what they call"; report --children --sort comm,symbol | grep -iE "mod_api_gen|mod_source|mod_surface" | head -90
+            echo "== threads"; report --no-children --sort comm; head -12 "$RUNNER_TEMP/report.txt"
+            echo "== own time"; report --no-children --sort symbol; head -25 "$RUNNER_TEMP/report.txt"
+            echo "== with what they call"; report --children --sort comm,symbol
+            grep -E "mod_api_gen|mod_source|mod_surface" "$RUNNER_TEMP/report.txt" | head -90 || true
           } > results/generator-profile.txt
           cat results/generator-profile.txt
       - name: Write the job summary
