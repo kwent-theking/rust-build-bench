@@ -46,6 +46,8 @@ CLEAR_RAM_GAIN = 1.10
 LEAST_RAM_MB = 500  # below this the machine's own ups and downs decide
 EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
+# Cargo names a library's kind by its crate types, so one with `crate-type = ["cdylib", "rlib"]` is not called "lib".
+LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 
 
@@ -146,9 +148,9 @@ def source_to_touch(project: Path) -> Path:
     members = found.get("workspace_default_members")
     targets = [target for package in found["packages"] if not members or package.get("id") in members
                for target in package["targets"]]
-    for kind in ("lib", "bin"):
+    for kinds in (LIBRARY_KINDS, {"bin"}):
         for target in targets:
-            if kind in target["kind"]:
+            if kinds & set(target["kind"]):
                 return Path(target["src_path"])
     raise SystemExit("no library or program found: pass --touch FILE")
 
@@ -355,7 +357,7 @@ def main() -> int:
     states = [state.strip() for state in args.states.split(",")]
     if set(states) - set(STATES):
         parser.error(f"--states may hold only {' and '.join(STATES)}")
-    only = set(filter(None, args.only.split(",")))
+    only = set(filter(None, map(str.strip, args.only.split(","))))
     if unknown := only - {change.id for change in CHANGES}:
         parser.error(f"unknown changes: {', '.join(sorted(unknown))}")
     if args.touch and not args.touch.is_file():
