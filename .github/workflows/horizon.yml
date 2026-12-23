@@ -120,7 +120,8 @@ jobs:
           ref: ${{ env.HORIZON }}
           path: project
           persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # The generator formats what it writes, so its tests need rustfmt.
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
       - if: matrix.side == 'fixed'
         working-directory: project
         run: git apply ../horizon/generator.diff
