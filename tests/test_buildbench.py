@@ -523,6 +523,30 @@ class Report(Folder):
         data, _ = self.build(raw)
         self.assertEqual((data["jobs"]["id"], data["steps"]["seconds"], data["experiments"]), ([2], [300], []))
 
+    def test_one_bad_file_does_not_stop_the_page(self) -> None:
+        good = measured("x", {"A": 2, "B": 1})
+        self.write(good)
+        expected = self.build(self.folder / "none")[0]["experiments"]
+        self.assertEqual(len(expected), 1)
+        bad = [[1], {"experiment": "x"}, *({**good[0], key: value} for key, value in (
+            ("seconds", float("nan")), ("seconds", 0), ("seconds", "1"), ("side", "C"), ("side", []), ("started", "never"),
+            ("machine", None), ("covers", ["x"]), ("covers", [{"job": []}]), ("ram_mb", "x"), ("link", 1), ("title", None)))]
+        self.write([*bad, *good])
+        for text in ("{", "[]", '{"x": 1}', '{"x": {"kept": "yes", "why": "x"}}'):
+            (self.results / "demo.verdicts.json").write_text(text, encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                data, page = self.build(self.folder / "none")
+            self.assertEqual(data["experiments"], expected)
+            self.assertEqual(said.getvalue().count("a row that cannot be used"), len(bad))
+            self.assertNotIn("NaN", page.split('id="data">', 1)[1].split("</script>", 1)[0])
+
+    def test_only_links_to_github_reach_the_page(self) -> None:
+        for link, kept in (("https://github.com/a/b/actions/runs/1", True), ("javascript:alert(1)", False),
+                           ("https://github.com.evil.example/", False), ("https://evil.example/", False)):
+            self.write([{**row, "link": link} for row in measured("x", {"A": 2, "B": 1})])
+            data, _ = self.build(self.folder / "none")
+            self.assertEqual({row[7] for row in data["experiments"][0]["rows"]}, {link if kept else ""})
+
     def test_names_cannot_break_out_of_the_page(self) -> None:
         plain = self.build(self.folder / "none")[1]
         nasty = "</script><script>alert(1)</script> /*DATA*/ /*SCRIPT*/"

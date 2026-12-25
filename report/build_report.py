@@ -13,6 +13,7 @@ import collections
 import datetime as dt
 import hashlib
 import json
+import math
 import random
 import statistics
 import sys
@@ -107,13 +108,45 @@ def speedup(a: list[float], b: list[float]) -> dict[str, float]:
             "low": ratios[int(.025 * BOOTSTRAPS)], "high": ratios[int(.975 * BOOTSTRAPS)]}
 
 
+def usable(row: Any) -> bool:
+    """Whether a measured row has everything the page needs. It was written beside third-party code: trust nothing."""
+    def number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+    try:
+        dt.datetime.fromisoformat(row["started"]).timestamp()
+        covers = row.get("covers", [])
+        return (all(isinstance(row[key], str) for key in ("experiment", "state", "title", "part", "change", "commit", "batch"))
+                and all(isinstance(row.get(key, ""), str) for key in ("project", "output", "link"))
+                and row["side"] in ("A", "B") and isinstance(row["status"], int) and isinstance(row["machine"], dict)
+                and all(number(row[key]) for key in ("seconds", "block", "position")) and row["seconds"] > 0
+                and all(row.get(key) is None or number(row[key]) for key in ("ram_mb", "free_ram_mb"))
+                and isinstance(covers, list) and all(isinstance(place, dict) and all(
+                    isinstance(text, str) for text in place.values()) for place in covers))
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def github_link(link: str) -> str:
+    return link if link.startswith("https://github.com/") else ""
+
+
+def verdicts_in(path: Path) -> dict[str, Any]:
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        return {name: verdict for name, verdict in found.items()
+                if verdict["kept"] in (True, False, None) and isinstance(verdict["why"], str)}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        print(f"{path}: these verdicts cannot be read, left out", file=sys.stderr)
+        return {}
+
+
 def read_verdicts(results: Path, written: Path) -> dict[str, Any]:
     """Every verdict by "<project>/<change id>"; the hand-written file wins over the measured ones."""
     found = {}
     for path in sorted(results.rglob("*.verdicts.json")):
         project = path.name.removesuffix(".verdicts.json")
-        changes = json.loads(path.read_text(encoding="utf-8"))
-        found.update({f"{project}/{change}": verdict for change, verdict in changes.items()})
+        found.update({f"{project}/{change}": verdict for change, verdict in verdicts_in(path).items()})
     if written.exists():
         found.update(json.loads(written.read_text(encoding="utf-8")))
     return found
@@ -124,6 +157,9 @@ def read_experiments(folder: Path, verdicts: dict[str, Any]) -> list[dict[str, A
     found: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
     for path in sorted(folder.rglob("*.jsonl")):
         for row in rows.lines(path):
+            if not usable(row):
+                print(f"{path}: a row that cannot be used, left out", file=sys.stderr)
+                continue
             found[row.get("project", "horizon"), row["experiment"], row["state"]].append(row)
     entries = []
     for (project, name, state), measured in found.items():
@@ -143,7 +179,7 @@ def read_experiments(folder: Path, verdicts: dict[str, Any]) -> list[dict[str, A
             "kept": verdict.get("kept"), "why": verdict.get("why", ""), **speedup(good["A"], good["B"]),
             "rows": [[row["side"], row["block"], row["position"], row["seconds"],
                       round(dt.datetime.fromisoformat(row["started"]).timestamp()), row["status"],
-                      row.get("free_ram_mb"), row.get("link", ""), row["batch"]] for row in measured]})
+                      row.get("free_ram_mb"), github_link(row.get("link", "")), row["batch"]] for row in measured]})
     return sorted(entries, key=lambda entry: (entry["project"], entry["id"] != "everything", -entry["times"],
                                               entry["id"], entry["state"]))
 
