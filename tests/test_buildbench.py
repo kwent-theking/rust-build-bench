@@ -208,6 +208,26 @@ class Runs(Folder):
                              if (row["experiment"], row["state"]) == (experiment, state)]
                     self.assertEqual("".join(sides), "ABBAABBAAB", (states, experiment, state))
 
+    def test_a_likely_gain_gets_more_runs_and_a_clear_answer_does_not(self) -> None:
+        # B's times; A always takes 1.0. The first three pairs leave the gain open.
+        for quick, pairs, kept in (([.8, .8, 1.2, .8, .8, .8, .8, .8, .8], 9, True), ([.5] * 9, 3, True),
+                                   ([.8, .8, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2], 9, False), ([1.1] * 9, 3, False)):
+            left = list(quick)
+
+            def build(command: list[str], env: dict[str, str], *_: Any) -> tuple[float, int]:
+                return (left.pop(0) if env.get("CARGO_INCREMENTAL") == "0" else 1.0), 0
+
+            with mock.patch(__name__ + ".declared_time", build), mock.patch.object(ab, "free_ram_mb", lambda: None), \
+                    mock.patch.object(buildbench.Bench, "check_tests", lambda *_: (True, "")):
+                try:
+                    self.bench("--only", "no-incremental", "--states", "cold")
+                except IndexError:  # the final comparison: not what is looked at here
+                    pass
+            rows = [row for row in self.rows() if row["experiment"] == "no-incremental"]
+            self.assertEqual((len(rows), self.verdicts()["no-incremental"]["kept"]), (2 * pairs, kept), quick)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.bench("--max-runs", "2")
+
     def test_a_cold_build_prepares_the_warm_runs(self) -> None:
         for states, extra in (("cold,warm", 0), ("warm", 4)):  # two sides, for the change and for everything
             self.bench("--only", "parallel-front-end", "--states", states, "--tests", "")
