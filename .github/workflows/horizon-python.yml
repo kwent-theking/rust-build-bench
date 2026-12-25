@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: horizon-rust/horizon
-          ref: d96f5f646151af2059f9570569f26958a41d8761
+          ref: bdd50bd92f72930894cb415ffd5a81c58a33e478
           path: ab-python/A
           fetch-depth: 0
           filter: blob:none

@@ -409,10 +409,10 @@ index d4a05200..fccfc47b 100644
              all(part in source for part in name.split("::")) for name in names):
          return []
 diff --git a/tools/ci/rust_tests.py b/tools/ci/rust_tests.py
-index 44491927..7cfed1cb 100644
+index 5bd54ee7..37ca04d7 100644
 --- a/tools/ci/rust_tests.py
 +++ b/tools/ci/rust_tests.py
-@@ -8,13 +8,26 @@ into other files. Used by tools/ci/check_game_boot_tests.py and tools/ci/move_to
+@@ -8,6 +8,8 @@ into other files. Used by tools/ci/check_game_boot_tests.py and tools/ci/move_to
  """
  
  import re
@@ -420,18 +420,12 @@ index 44491927..7cfed1cb 100644
 +from functools import lru_cache
  from typing import NamedTuple
  
- # What `blank` acts on: a comment, a raw string (group 1: its hashes), a string, a quote (character or lifetime).
--TOKEN = re.compile(r"""//|/\*|(?<!\w)[bc]?r(#*)"|(?<!\w)[bc]?"|"|'""")
-+# The lookahead only skips ahead: it names every character a token can start with, which the engine finds much
-+# faster than it tries each alternative at each position.
-+TOKEN = re.compile(r"""(?=[/"'rbc])(?://|/\*|(?<!\w)[bc]?r(#*)"|(?<!\w)[bc]?"|"|')""")
- NOT_NEWLINE = re.compile(r"[^\n]")
+ # What `blank` acts on: a comment, a string (`raw_hashes` tells a raw one), a quote (character or lifetime).
+@@ -16,7 +18,12 @@ COMMENT_EDGE = re.compile(r"/\*|\*/")
+ STRING_END = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*', re.S)
+ NOT_NEWLINE = re.compile(r"[^\n]+")
  BRACES = re.compile(r"[{}]")
 -FN = re.compile(r"\bfn\s+(?:r#)?([A-Za-z_]\w*)")
-+# A block comment's opening and closing marks, which nest.
-+COMMENT_EDGE = re.compile(r"/\*|\*/")
-+# A string's content: up to its closing quote, or to a backslash with nothing left to escape.
-+STRING_BODY = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*', re.DOTALL)
 +# What decides where a signature ends. `->` comes first, so that its `>` does not close an angle bracket.
 +SIGNATURE_MARK = re.compile(r"->|[(<\[)>\]{;]")
 +# What decides where the item before a function ends.
@@ -441,8 +435,8 @@ index 44491927..7cfed1cb 100644
  ATTRIBUTE = re.compile(r"#\s*\[\s*((?:\w+\s*::\s*)*\w+)")
  # The attributes that make a function a test: `#[test]`, and the `#[tokio::test]`-style ones of async runtimes.
  # The daily run's mark, and the literal `functions` must keep for `Function.is_daily` to see it.
-@@ -46,6 +59,8 @@ class Function(NamedTuple):
-         return bool(DAILY_MARK.search(self.attribute_text))
+@@ -73,6 +80,8 @@ def spaces(text):
+     return NOT_NEWLINE.sub(lambda run: " " * len(run[0]), text)
  
  
 +# The last result only: a check that looks at a file's blanked text and then at its functions scans it once.
@@ -450,41 +444,7 @@ index 44491927..7cfed1cb 100644
  def blank(source, keep=frozenset()):
      """`source` with comments and literal contents replaced by spaces, line breaks kept.
  
-@@ -65,14 +80,12 @@ def blank(source, keep=frozenset()):
-             wipe(i, end)
-             i = end
-         elif source.startswith("/*", i):
--            depth, j = 1, i + 2
--            while j < n and depth:
--                if source.startswith("/*", j):
--                    depth, j = depth + 1, j + 2
--                elif source.startswith("*/", j):
--                    depth, j = depth - 1, j + 2
--                else:
--                    j += 1
-+            depth, j = 1, n
-+            for edge in COMMENT_EDGE.finditer(source, i + 2):
-+                depth += 1 if edge[0] == "/*" else -1
-+                if not depth:
-+                    j = edge.end()
-+                    break
-             wipe(i, j)
-             i = j
-         elif token[1] is not None:
-@@ -85,9 +98,9 @@ def blank(source, keep=frozenset()):
-             i = end + len(close)
-         elif c != "'":
-             start = token.end()
--            j = start
--            while j < n and source[j] != '"':
--                j += 2 if source[j] == "\\" else 1
-+            j = STRING_BODY.match(source, start).end()
-+            if j < n and source[j] == "\\":
-+                j = n
-             if source[start:j] not in keep:
-                 wipe(start, j)
-             i = j + 1
-@@ -116,47 +129,51 @@ def matching_brace(text, start):
+@@ -144,47 +153,51 @@ def matching_brace(text, start):
      return len(text)
  
  

@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HORIZON: d96f5f646151af2059f9570569f26958a41d8761
+  HORIZON: bdd50bd92f72930894cb415ffd5a81c58a33e478
   RUSTUP_TOOLCHAIN: 1.99.1
 
 defaults:

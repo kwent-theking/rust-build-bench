@@ -50,7 +50,7 @@
   {
     "name": "horizon",
     "repo": "horizon-rust/horizon",
-    "sha": "43bfa33e557b638056b6462a778194a79cb4a516",
+    "sha": "bdd50bd92f72930894cb415ffd5a81c58a33e478",
     "level": "4 hardest",
     "os": ["windows-2025"],
     "rust": "1.99.1",
@@ -66,7 +66,7 @@
   {
     "name": "horizon-client",
     "repo": "horizon-rust/horizon",
-    "sha": "43bfa33e557b638056b6462a778194a79cb4a516",
+    "sha": "bdd50bd92f72930894cb415ffd5a81c58a33e478",
     "level": "4 hardest",
     "os": ["ubuntu-24.04"],
     "rust": "1.99.1",

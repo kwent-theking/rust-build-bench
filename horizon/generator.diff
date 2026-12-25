@@ -1,25 +1,3 @@
-diff --git a/Cargo.toml b/Cargo.toml
-index 2bded7b4..6b012395 100644
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -180,6 +180,17 @@ opt-level = 3
- opt-level = 3
- [profile.dev.package.proc-macro2]
- opt-level = 3
-+# The generator's own helpers, and what syn and proc-macro2 call for every character and token they read or write.
-+[profile.dev.package.horizon-mod-source]
-+opt-level = 3
-+[profile.dev.package.horizon-mod-surface]
-+opt-level = 3
-+[profile.dev.package.horizon-game-discovery]
-+opt-level = 3
-+[profile.dev.package.quote]
-+opt-level = 3
-+[profile.dev.package.unicode-ident]
-+opt-level = 3
- [profile.release.package.horizon-mod-api-gen]
- opt-level = 3
- [profile.release.package.syn]
 diff --git a/crates/horizon-mod-api-gen/examples/hook_snapshot.rs b/crates/horizon-mod-api-gen/examples/hook_snapshot.rs
 index a1c19553..7f82a522 100644
 --- a/crates/horizon-mod-api-gen/examples/hook_snapshot.rs

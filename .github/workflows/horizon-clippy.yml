@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: horizon-rust/horizon
-          ref: 43bfa33e557b638056b6462a778194a79cb4a516
+          ref: bdd50bd92f72930894cb415ffd5a81c58a33e478
           path: horizon-source
           fetch-depth: 0
           filter: blob:none
