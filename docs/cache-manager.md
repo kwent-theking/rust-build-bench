@@ -74,7 +74,8 @@ A unit of one layout is never kept by a record of the other: after an upgrade th
 
 ## Limits
 
-- A command recorded once and never again keeps its units for good. Delete `cachekeeper.json` and record again.
+- A command recorded once and never again keeps its units for good, unless `clean` gets `--forget-days 30`: commands not
+  recorded for that long then protect nothing. `clean` lists them, and forgets them only with `--apply`.
 - A separate `build.build-dir` is refused. Cargo calls the build folder layout internal and may change it again; a
   layout this tool does not know is refused by `record` and left alone by `clean`.
 - A build started through anything other than `record` does not count as use.
