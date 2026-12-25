@@ -2,7 +2,7 @@
   "id": "python-tests",
   "title": "verify: Python tests",
   "part": "verify (tree and Python tests)",
-  "change": "Faster Rust source scanner, files scanned once where possible, test modules started by measured time and the slowest one split by test class",
+  "change": "The Rust test inventory parses each file once and reads its targets on every core; faster Rust source scanner",
   "covers": [
     {
       "workflow": "checks",

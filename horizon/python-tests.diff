@@ -1,21 +1,300 @@
-diff --git a/docs/ci-runners.md b/docs/ci-runners.md
-index 833e4526..dfd12931 100644
---- a/docs/ci-runners.md
-+++ b/docs/ci-runners.md
-@@ -74,7 +74,7 @@ per part, side by side, each on a size that fits it:
- | Job | Runner | Merge queue |
- | --- | --- | --- |
- | `verify (which parts run)` (`verify-scope`): `tools/ci/rust_changes.py`'s answers for the launcher and Rust parts, so a change that doesn't reach a part never starts its runner | 2 vCPU | yes |
--| `verify (tree and Python tests)` (`verify-tree`) | 8 vCPU: the Python tests run one module per process (`tools/ci/unittest_parallel.py`) | yes |
-+| `verify (tree and Python tests)` (`verify-tree`) | 8 vCPU: the Python tests run one module per process, a long module split by test class (`tools/ci/unittest_parallel.py`) | yes |
- | `verify (format and lint)` (`verify-lint`), when `verify-scope` finds a Rust change (always on main's pushes) | 16 vCPU: clippy keeps them busy | no |
- | `verify (server build lint)` (`verify-server`), when `verify-scope` finds a Rust change | 4 vCPU: its clippy keeps about two cores busy | no |
- | `verify (launcher)` (`verify-launcher`), when `verify-scope` (`rust_changes.py --launcher`) says the change reaches it | 8 vCPU | no |
+diff --git a/crates/horizon-game-discovery/src/main.rs b/crates/horizon-game-discovery/src/main.rs
+index 9b7d7e15..e062239c 100644
+--- a/crates/horizon-game-discovery/src/main.rs
++++ b/crates/horizon-game-discovery/src/main.rs
+@@ -1,10 +1,12 @@
+ //! Source-only test identities for CI. Input: PACKAGE<TAB>TARGET<TAB>crate-root<TAB>manifest-directory.
+ //! Output: JSONL records with package, target, path, line, name, ignored and reason.
+ use std::{
+-    collections::BTreeMap,
+-    fs,
+-    io::{self, BufRead},
++    cell::RefCell,
++    collections::{BTreeMap, HashMap},
++    fmt::Write as _,
++    io::{self, Read, Write as _},
+     path::{Path, PathBuf},
++    sync::atomic::{AtomicUsize, Ordering},
+ };
+ use syn::{Attribute, Expr, Item, Lit, Meta, parse::Parser};
+ 
+@@ -21,14 +23,13 @@ fn literal(attribute: &Attribute) -> Option<String> {
+     Some(value.value())
+ }
+ 
+-fn parse(
++fn expand(
+     root: &Path,
+     manifest: &Path,
+     exports: Option<&BTreeMap<String, String>>,
+     path: &Path,
+-    source: &str,
++    mut parsed: syn::File,
+ ) -> Result<syn::File, String> {
+-    let mut parsed = syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
+     parsed.items = expand_items(root, manifest, exports, path, parsed.items)?;
+     Ok(parsed)
+ }
+@@ -145,24 +146,29 @@ fn manifest_include(
+     Ok(Some(path))
+ }
+ 
+-fn emit(
+-    package: &str,
+-    target: &str,
+-    root: &Path,
+-    file: &Path,
+-    module: &str,
+-    items: &[Item],
+-) -> Result<(), String> {
++/// A test function as its own file declares it.
++struct Test {
++    /// Its path within the file's module.
++    name: String,
++    line: usize,
++    ignored: bool,
++    reason: Option<String>,
++}
++
++/// The test functions among `items`, in order, with `module` as the path of the inline module they are in.
++fn tests(file: &Path, module: &str, items: &[Item], found: &mut Vec<Test>) -> Result<(), String> {
++    let name = |ident: &syn::Ident| {
++        if module.is_empty() {
++            ident.to_string()
++        } else {
++            format!("{module}::{ident}")
++        }
++    };
+     for item in items {
+         match item {
+             Item::Mod(child) => {
+                 if let Some((_, items)) = &child.content {
+-                    let name = if module.is_empty() {
+-                        child.ident.to_string()
+-                    } else {
+-                        format!("{module}::{}", child.ident)
+-                    };
+-                    emit(package, target, root, file, &name, items)?;
++                    tests(file, &name(&child.ident), items, found)?;
+                 }
+             }
+             Item::Fn(function)
+@@ -171,11 +177,7 @@ fn emit(
+                     .iter()
+                     .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test")) =>
+             {
+-                let name = if module.is_empty() {
+-                    function.sig.ident.to_string()
+-                } else {
+-                    format!("{module}::{}", function.sig.ident)
+-                };
++                let name = name(&function.sig.ident);
+                 let attribute = function.attrs.iter().find(|a| a.path().is_ident("ignore"));
+                 let reason = match attribute {
+                     None => None,
+@@ -184,17 +186,12 @@ fn emit(
+                         format!("{}: {name}: ignore reason must be a string", file.display())
+                     })?),
+                 };
+-                let relative = file
+-                    .strip_prefix(root)
+-                    .map_err(|e| format!("{}: {e}", file.display()))?;
+-                println!(
+-                    "{}",
+-                    serde_json::json!({
+-                        "package": package, "target": target, "path": relative,
+-                        "line": function.sig.fn_token.span.start().line, "name": name,
+-                        "ignored": attribute.is_some(), "reason": reason,
+-                    })
+-                );
++                found.push(Test {
++                    name,
++                    line: function.sig.fn_token.span.start().line,
++                    ignored: attribute.is_some(),
++                    reason,
++                });
+             }
+             _ => {}
+         }
+@@ -202,6 +199,118 @@ fn emit(
+     Ok(())
+ }
+ 
++/// The records of one input line's target.
++fn target_tests(
++    root: &Path,
++    exports: Option<&BTreeMap<String, String>>,
++    line: &str,
++) -> Result<String, String> {
++    let fields: Vec<_> = line.split('\t').collect();
++    let [package, target, path, manifest] = fields.as_slice() else {
++        return Err("expected PACKAGE<TAB>TARGET<TAB>crate-root<TAB>manifest-directory".into());
++    };
++    let manifest = root.join(manifest);
++    let file = root.join(path);
++    let directory = file
++        .parent()
++        .ok_or("crate root has no parent")?
++        .to_path_buf();
++    // Each file's tests, read from the walk's own parse before its includes are expanded.
++    let read = RefCell::new(HashMap::new());
++    let files = mod_source::modules::walk_module_files(
++        "root".into(),
++        file,
++        directory,
++        false,
++        true,
++        |path, source| {
++            let parsed = syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
++            let mut found = Vec::new();
++            let result = tests(path, "", &parsed.items, &mut found).map(|()| found);
++            read.borrow_mut().insert(path.to_path_buf(), result);
++            expand(root, &manifest, exports, path, parsed)
++        },
++    )?;
++    let read = read.into_inner();
++    let mut records = String::new();
++    for file in files {
++        let found = read[&file.path].as_ref().map_err(String::clone)?;
++        if found.is_empty() {
++            continue;
++        }
++        let path = file
++            .path
++            .canonicalize()
++            .map_err(|e| format!("{}: {e}", file.path.display()))?;
++        let relative = path
++            .strip_prefix(root)
++            .map_err(|e| format!("{}: {e}", path.display()))?;
++        let module = if file.module == "root" {
++            String::new()
++        } else {
++            let module = file
++                .module
++                .strip_prefix("root::")
++                .ok_or("module walker returned an unexpected root")?;
++            format!("{module}::")
++        };
++        for test in found {
++            let record = serde_json::json!({
++                "package": package, "target": target, "path": relative,
++                "line": test.line, "name": format!("{module}{}", test.name),
++                "ignored": test.ignored, "reason": test.reason,
++            });
++            writeln!(records, "{record}").expect("writing to a string");
++        }
++    }
++    Ok(records)
++}
++
++/// Sources nest deep, so a thread that parses them gets a deep stack.
++const READER_STACK: usize = 64 << 20;
++
++/// [`target_tests`] of every line, in their order, on every core.
++fn all_tests(
++    root: &Path,
++    exports: Option<&BTreeMap<String, String>>,
++    lines: &[&str],
++) -> Result<Vec<String>, String> {
++    let next = AtomicUsize::new(0);
++    let worker = || {
++        let mut done = Vec::new();
++        while let Some((at, line)) = {
++            let at = next.fetch_add(1, Ordering::Relaxed);
++            lines.get(at).map(|line| (at, line))
++        } {
++            done.push((at, target_tests(root, exports, line)));
++            // The target's syntax trees are gone; their source text goes too.
++            proc_macro2::extra::invalidate_current_thread_spans();
++        }
++        done
++    };
++    let cores = std::thread::available_parallelism().map_or(1, usize::from);
++    let mut done = std::thread::scope(|scope| {
++        let threads = (0..cores.min(lines.len()))
++            .map(|_| {
++                std::thread::Builder::new()
++                    .stack_size(READER_STACK)
++                    .spawn_scoped(scope, worker)
++                    .map_err(|e| format!("a source reader: {e}"))
++            })
++            .collect::<Result<Vec<_>, _>>()?;
++        let mut done = Vec::with_capacity(lines.len());
++        for thread in threads {
++            match thread.join() {
++                Ok(read) => done.extend(read),
++                Err(panic) => std::panic::resume_unwind(panic),
++            }
++        }
++        Ok::<_, String>(done)
++    })?;
++    done.sort_unstable_by_key(|(at, _)| *at);
++    done.into_iter().map(|(_, records)| records).collect()
++}
++
+ fn run() -> Result<(), String> {
+     let root = std::env::args_os()
+         .nth(1)
+@@ -229,44 +338,16 @@ fn run() -> Result<(), String> {
+     } else {
+         None
+     };
+-    for line in io::stdin().lock().lines() {
+-        let line = line.map_err(|e| e.to_string())?;
+-        let fields: Vec<_> = line.split('\t').collect();
+-        let [package, target, path, manifest] = fields.as_slice() else {
+-            return Err("expected PACKAGE<TAB>TARGET<TAB>crate-root<TAB>manifest-directory".into());
+-        };
+-        let manifest = root.join(manifest);
+-        let file = root.join(path);
+-        let directory = file
+-            .parent()
+-            .ok_or("crate root has no parent")?
+-            .to_path_buf();
+-        let files = mod_source::modules::walk_module_files(
+-            "root".into(),
+-            file,
+-            directory,
+-            false,
+-            true,
+-            |path, source| parse(&root, &manifest, exports.as_ref(), path, source),
+-        )?;
+-        for file in files {
+-            let path = file
+-                .path
+-                .canonicalize()
+-                .map_err(|e| format!("{}: {e}", file.path.display()))?;
+-            let source =
+-                fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+-            let parsed =
+-                syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+-            let module = if file.module == "root" {
+-                ""
+-            } else {
+-                file.module
+-                    .strip_prefix("root::")
+-                    .ok_or("module walker returned an unexpected root")?
+-            };
+-            emit(package, target, &root, &path, module, &parsed.items)?;
+-        }
++    let mut input = String::new();
++    io::stdin()
++        .read_to_string(&mut input)
++        .map_err(|e| e.to_string())?;
++    let lines: Vec<_> = input.lines().collect();
++    let mut output = io::stdout().lock();
++    for records in all_tests(&root, exports.as_ref(), &lines)? {
++        output
++            .write_all(records.as_bytes())
++            .map_err(|e| e.to_string())?;
+     }
+     Ok(())
+ }
 diff --git a/tests/test_check_game_boot_tests.py b/tests/test_check_game_boot_tests.py
-index 7feb9cfe..482aa287 100644
+index 4290c31a..54ab2b48 100644
 --- a/tests/test_check_game_boot_tests.py
 +++ b/tests/test_check_game_boot_tests.py
-@@ -58,6 +58,31 @@ class RustTests(unittest.TestCase):
+@@ -60,6 +60,31 @@ class RustTests(unittest.TestCase):
          self.assertFalse(found["helper"].is_test)
          self.assertIn("f();", found["helper"].body)
  
@@ -47,113 +326,22 @@ index 7feb9cfe..482aa287 100644
  
  class GameBootCheck(unittest.TestCase):
      NAMES = ["Game::new", "with_game"]
-diff --git a/tests/test_unittest_parallel.py b/tests/test_unittest_parallel.py
-index d7bc9f22..68b5b4ea 100644
---- a/tests/test_unittest_parallel.py
-+++ b/tests/test_unittest_parallel.py
-@@ -1,14 +1,85 @@
--"""Regression: a forked test module runs the atexit handlers the subprocess path would."""
-+"""tools/ci/unittest_parallel.py: the order modules start in, the parts of a split module, and a forked module running
-+the atexit handlers the subprocess path would."""
- import os
- from pathlib import Path
- import subprocess
- import sys
-+import tempfile
- import textwrap
- import unittest
-+from unittest.mock import patch
-+
-+from tools.ci import unittest_parallel as runner
- 
- ROOT = Path(__file__).resolve().parents[1]
- 
- 
-+class SchedulingTests(unittest.TestCase):
-+    def schedule(self, sizes, seconds, split=None):
-+        with tempfile.TemporaryDirectory() as folder:
-+            found = []
-+            for name, size in sizes.items():
-+                path = Path(folder, f"{name}.py")
-+                path.write_bytes(b"#" * size)
-+                found.append((name, path))
-+            with patch.object(runner, "SPLIT", split or {}):
-+                return runner.schedule(found, seconds)
-+
-+    def test_measured_times_order_the_start_and_file_size_estimates_the_rest(self):
-+        units = self.schedule({"test_big": 1000, "test_slow": 100, "test_new": 3000, "test_small": 10},
-+                              {"test_big": 10.0, "test_slow": 50.0, "test_gone": 99.0})
-+        self.assertEqual([name for name, _ in units], ["test_new", "test_slow", "test_big", "test_small"])
-+
-+    def test_a_split_module_is_scheduled_once_per_part(self):
-+        units = self.schedule({"test_a": 10, "test_b": 20}, {"test_a": 5.0}, {"test_a": 2})
-+        self.assertEqual(units, [("test_b", None), ("test_a", (0, 2)), ("test_a", (1, 2))])
-+
-+
-+class SplitModuleTests(unittest.TestCase):
-+    SOURCE = textwrap.dedent(
-+        """
-+        import unittest
-+
-+        class A(unittest.TestCase):
-+            def test_one(self): pass
-+            def test_two(self): pass
-+
-+        class B(unittest.TestCase):
-+            def test_three(self): self.fail("broken")
-+
-+        class C(unittest.TestCase):
-+            def test_four(self): pass
-+        """
-+    )
-+
-+    def parts(self, count):
-+        with tempfile.TemporaryDirectory() as folder:
-+            Path(folder, "tests").mkdir()
-+            Path(folder, "tests/test_parts.py").write_text(self.SOURCE)
-+            results = []
-+            for index in range(count):
-+                done = subprocess.run(
-+                    [sys.executable, "-c", runner.LOAD_PART, "test_parts", str(index), str(count)],
-+                    cwd=folder, capture_output=True, text=True, check=False,
-+                )
-+                output = done.stdout + done.stderr
-+                ran = runner.RAN.search(output)
-+                results.append(("test_parts", done.returncode, output, int(ran[1]), 1.0))
-+            return results
-+
-+    def test_the_parts_run_every_test_once_and_keep_the_failure(self):
-+        name, status, output, ran, seconds = runner.merge(self.parts(2))
-+        self.assertEqual((name, status, ran, seconds), ("test_parts", 1, 4, 2.0))
-+        self.assertIn("broken", output)
-+        self.assertNotIn("did not run each", output)
-+
-+    def test_a_missing_part_fails_the_module(self):
-+        passing = [result for result in self.parts(2) if result[1] == 0]
-+        _name, status, output, _ran, _seconds = runner.merge(passing)
-+        self.assertEqual(status, 1)
-+        self.assertIn("did not run each of its tests once", output)
-+
-+
- @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
- class ForkedChildExitTests(unittest.TestCase):
-     def test_child_runs_atexit_handlers_before_exiting(self):
 diff --git a/tools/ci/check_game_boot_tests.py b/tools/ci/check_game_boot_tests.py
-index efba43f9..b11d2a4b 100644
+index 5b00ad32..e9238972 100644
 --- a/tools/ci/check_game_boot_tests.py
 +++ b/tools/ci/check_game_boot_tests.py
-@@ -57,6 +57,9 @@ def call(name):
+@@ -97,6 +97,9 @@ def fixture_routes(source, names):
  
  def offenders(source, names):
      """(test function, what it reaches) for every unignored test in `source` that reaches a fixture in `names`."""
 +    # Every test attribute holds the word `test`, so a file without it has no offender.
 +    if "test" not in source:
 +        return []
-     calls = {name: call(name) for name in names}
+     calls = {name: (call(name), chain) for name, chain in fixture_routes(source, names).items()}
      # Helpers are followed within the file only, so a file that calls no fixture has no offender.
-     if not any(all(part in source for part in name.split("::")) and calls[name].search(source) for name in names):
+     if not any(all(part in source for part in name.split("::")) and pattern.search(source)
 diff --git a/tools/ci/check_ignored_test_rows.py b/tools/ci/check_ignored_test_rows.py
-index 9dc197c5..1c4f054e 100644
+index a498e36a..8ab7ce3f 100644
 --- a/tools/ci/check_ignored_test_rows.py
 +++ b/tools/ci/check_ignored_test_rows.py
 @@ -88,6 +88,7 @@ def ignored_in_file(path, source, packages, kind):
@@ -204,25 +392,20 @@ index 9dc197c5..1c4f054e 100644
                             for attribute_path in rust_tests.ATTRIBUTE.findall(prefix))
          candidates[start] = rust_tests.Function(match[1], text.count("\n", 0, start) + 1, attributes, prefix, "")
 diff --git a/tools/ci/check_process_tests.py b/tools/ci/check_process_tests.py
-index a7254d77..c384f9cc 100644
+index d4a05200..fccfc47b 100644
 --- a/tools/ci/check_process_tests.py
 +++ b/tools/ci/check_process_tests.py
-@@ -66,12 +66,16 @@ def local_call(name):
- 
- def offenders_in(source, listed):
-     """(test function, how it starts a process) for every un-ignored test in `source` that starts one."""
-+    # Every test attribute holds the word `test`, so a file without it has none.
-+    if "test" not in source:
-+        return []
-     # A listed helper imported under another name (`use crate::leases::isolated_test as isolated;`) is listed too.
-     names = [*listed, *(alias for name in listed
-                         for alias in re.findall(rf"\b{re.escape(name.rsplit('::', 1)[-1])}\s+as\s+(\w+)", source))]
+@@ -78,9 +78,10 @@ def offenders_in(source, listed):
+                         for alias in re.findall(rf"{re.escape(short)}(?<!\w{re.escape(short)})\s+as\s+(\w+)", source))]
      # A `Command` in a comment or a string literal is not a constructed process (the bodies checked below are
      # already blanked by rust_tests.functions), so decide this on a comment/string-free view of the source.
--    command = bool(COMMAND.search(rust_tests.blank(source)))
-+    # `WINDOWS` as below, so the file is blanked once; blanking never adds text, so a file without the word needs none.
+-    # Plain substrings first, as `rust_tests.blank` is slow and most test files have nothing to find.
++    # Plain substrings first, as `rust_tests.blank` is slow and most test files have nothing to find. `WINDOWS` as
++    # below, so a file is blanked once.
+     spawns = "spawn" in source and bool(SPAWN.search(source))
+-    command = "Command" in source and bool(COMMAND.search(rust_tests.blank(source)))
 +    command = "Command" in source and bool(COMMAND.search(rust_tests.blank(source, WINDOWS)))
-     if not SPAWN.search(source) and not command and not any(
+     if not spawns and not command and not any(
              all(part in source for part in name.split("::")) for name in names):
          return []
 diff --git a/tools/ci/rust_tests.py b/tools/ci/rust_tests.py
@@ -387,332 +570,3 @@ index 44491927..7cfed1cb 100644
 -                              text[brace + 1:end - 1]))
 +        found.append(Function(match[1], line, attributes, prefix, text[brace + 1:end - 1]))
      return found
-diff --git a/tools/ci/unittest_parallel.py b/tools/ci/unittest_parallel.py
-index dff6e188..2a4eb64f 100755
---- a/tools/ci/unittest_parallel.py
-+++ b/tools/ci/unittest_parallel.py
-@@ -6,6 +6,11 @@ runs alone in its own process (`discover -s tests -p <file>`, so imports resolve
- Modules in importable subpackages are found as discover finds them and run under their dotted names, each once.
- A failing module's whole output is printed, and the exit status is 1 when any module failed.
- 
-+The longest module starts first, by the seconds it took on CI (tools/ci/unittest_seconds.json; a module not listed
-+is estimated from its file size). A module in SPLIT runs as several processes, each loading the whole module and
-+running every SPLIT[module]-th of its test classes; it is reported once, and fails when the parts did not run each
-+of its tests exactly once between them.
-+
- On platforms with fork (Linux, macOS) each module runs in a child forked from this process, so the interpreter and
- the stdlib imports below are already warm and only the module itself is imported per run; on Windows each module
- gets a fresh `python -c` interpreter.
-@@ -13,10 +18,12 @@ gets a fresh `python -c` interpreter.
- import argparse
- import atexit
- from concurrent.futures import ThreadPoolExecutor, as_completed
-+import json
- import os
- from pathlib import Path
- import re
- import signal
-+import statistics
- import subprocess
- import sys
- import tempfile
-@@ -28,11 +35,33 @@ ROOT = Path(__file__).resolve().parents[2]
- RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
- # unittest's status when a module has no test to run (Python 3.12+): not a failure.
- NO_TESTS = 5
-+# Seconds per module on CI, only to order the start: refresh from the step's log when the slow ones change.
-+SECONDS = Path(__file__).with_name("unittest_seconds.json")
-+# Modules longer than their share of the run, and the processes each runs as.
-+SPLIT = {"test_daily_rows_coverage": 2}
-+PART = re.compile(r"^PART ran (\d+) of (\d+) tests$", re.M)
- 
- 
- # discover's import setup: tests/ first on sys.path, so modules import by their dotted names under it.
- LOAD = "import sys, unittest; sys.path.insert(0, 'tests'); unittest.main(module=None)"
- 
-+# LOAD for one part of a split module: argv is the module, the part's index and the number of parts. Whole classes,
-+# so class fixtures run as they do unsplit; picked from what the loader found, so a new test is never left out.
-+LOAD_PART = """
-+import sys, unittest
-+sys.path.insert(0, 'tests')
-+name, index, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-+def flatten(suite):
-+    for test in suite:
-+        yield from flatten(test) if isinstance(test, unittest.TestSuite) else (test,)
-+tests = list(flatten(unittest.defaultTestLoader.loadTestsFromName(name)))
-+classes = list(dict.fromkeys(map(type, tests)))
-+picked = [test for test in tests if classes.index(type(test)) % count == index]
-+print(f"PART ran {len(picked)} of {len(tests)} tests", flush=True)
-+runner = unittest.TextTestRunner(warnings=None if sys.warnoptions else "default")
-+sys.exit(not runner.run(unittest.TestSuite(picked)).wasSuccessful())
-+"""
-+
- # Loaded once here, inherited by every forked module: stdlib only, so no test module sees another's state.
- PRELOAD = (
-     "contextlib", "io", "json", "pathlib", "re", "shutil", "subprocess", "sys", "tempfile", "time", "unittest",
-@@ -65,7 +94,7 @@ def report(name, status, output, ran, seconds, failed, times):
- 
- 
- def summarize(found, jobs, start, tests, times, failed):
--    print(f"\nRan {tests} tests in {len(found)} modules, {jobs} at a time, in {time.monotonic() - start:.1f} s")
-+    print(f"\nRan {tests} tests in {found} modules, {jobs} at a time, in {time.monotonic() - start:.1f} s")
-     print("Slowest: " + ", ".join(f"{name} {seconds:.1f} s" for seconds, name in sorted(times, reverse=True)[:5]))
-     if failed:
-         print(f"FAILED: {', '.join(sorted(failed))}")
-@@ -73,31 +102,81 @@ def summarize(found, jobs, start, tests, times, failed):
-     return 0
- 
- 
--def run(module):
--    """One module in a fresh `python -c` interpreter (the no-fork platforms)."""
--    name, _path = module
-+def schedule(found, seconds):
-+    """`found` as (name, part) units, longest first; `part` is None, or (index, count) of a split module. A module
-+    without a time is estimated at the median seconds per byte of those with one."""
-+    sizes = {name: path.stat().st_size for name, path in found}
-+    rate = statistics.median([seconds[name] / sizes[name] for name in sizes if name in seconds and sizes[name]] or [1])
-+    units = []
-+    for name in sorted(sizes, key=lambda name: (-seconds.get(name, sizes[name] * rate), name)):
-+        count = SPLIT.get(name, 1)
-+        units += [(name, (index, count) if count > 1 else None) for index in range(count)]
-+    return units
-+
-+
-+def command(name, part):
-+    """The code a module's process runs, and its arguments."""
-+    return (LOAD, [name]) if part is None else (LOAD_PART, [name, *map(str, part)])
-+
-+
-+def merge(results):
-+    """The parts of one split module as a single result, failed when they did not run its tests exactly once."""
-+    name = results[0][0]
-+    status = next((result[1] for result in results if result[1] not in (0, NO_TESTS)), 0)
-+    output = "".join(result[2] for result in results if result[1] not in (0, NO_TESTS))
-+    counts = [PART.search(result[2]) for result in results]
-+    if not all(counts) or len({count[2] for count in counts}) != 1 or \
-+            sum(int(count[1]) for count in counts) != int(counts[0][2]):
-+        status = status or 1
-+        output += f"\n{name}: its parts did not run each of its tests once: " + \
-+                  ", ".join(count[0] if count else "no count" for count in counts) + "\n"
-+    return name, status, output, sum(result[3] for result in results), sum(result[4] for result in results)
-+
-+
-+class Tally:
-+    """Reports each module once all of its parts are done, keeping the totals the summary needs."""
-+
-+    def __init__(self, units):
-+        self.waiting = {name: part[1] if part else 1 for name, part in units}
-+        self.parts, self.failed, self.times, self.tests = {}, [], [], 0
-+
-+    def add(self, result):
-+        name = result[0]
-+        done = self.parts.setdefault(name, [])
-+        done.append(result)
-+        if len(done) < self.waiting[name]:
-+            return
-+        if name in SPLIT and self.waiting[name] > 1:
-+            result = merge(done)
-+        _name, status, output, ran, seconds = result
-+        self.tests += ran
-+        report(name, status, output, ran, seconds, self.failed, self.times)
-+
-+
-+def run(unit):
-+    """One module, or part of one, in a fresh `python -c` interpreter (the no-fork platforms)."""
-+    name, part = unit
-+    code, arguments = command(name, part)
-     start = time.monotonic()
-     result = subprocess.run(
--        [sys.executable, "-c", LOAD, name],
-+        [sys.executable, "-c", code, *arguments],
-         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-     )
-     ran = RAN.search(result.stdout)
-     return name, result.returncode, result.stdout, int(ran.group(1)) if ran else 0, time.monotonic() - start
- 
- 
--def run_all(found, jobs):
-+def run_all(units, jobs):
-     start = time.monotonic()
--    failed, tests, times = [], 0, []
-+    tally = Tally(units)
-     with ThreadPoolExecutor(max_workers=jobs) as pool:
--        for future in as_completed([pool.submit(run, module) for module in found]):
--            name, status, output, ran, seconds = future.result()
--            tests += ran
--            report(name, status, output, ran, seconds, failed, times)
--    return summarize(found, jobs, start, tests, times, failed)
-+        for future in as_completed([pool.submit(run, unit) for unit in units]):
-+            tally.add(future.result())
-+    return summarize(len(tally.waiting), jobs, start, tally.tests, tally.times, tally.failed)
- 
- 
--def child(name, output):
--    """Runs in the forked child: one module, its output in `output`, then exits with unittest's status."""
-+def child(name, output, part=None):
-+    """Runs in the forked child: one module or part of one, its output in `output`, then exits with unittest's status."""
-     code = 1
-     try:
-         os.dup2(output.fileno(), 1)
-@@ -110,9 +189,10 @@ def child(name, output):
-         # The namespace `python -c` hands the module: __main__ holds only what LOAD imports, argv is its own.
-         main = types.ModuleType("__main__")
-         sys.modules["__main__"] = main
--        sys.argv = ["-c", name]
-+        load, arguments = command(name, part)
-+        sys.argv = ["-c", *arguments]
-         try:
--            exec(LOAD, main.__dict__)
-+            exec(load, main.__dict__)
-         except SystemExit as exit:
-             code = exit.code if isinstance(exit.code, int) else 0 if exit.code is None else 1
-         except BaseException:
-@@ -128,15 +208,15 @@ def child(name, output):
-             os._exit(code)
- 
- 
--def spawn(name):
--    """Fork a child running one module; returns the handle `finish` reads."""
-+def spawn(name, part):
-+    """Fork a child running one module or part of one; returns the handle `finish` reads."""
-     output = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
-     sys.stdout.flush()
-     sys.stderr.flush()
-     start = time.monotonic()
-     pid = os.fork()
-     if pid == 0:
--        child(name, output)
-+        child(name, output, part)
-     return pid, name, start, output
- 
- 
-@@ -149,21 +229,19 @@ def finish(handle, status):
-     return name, os.waitstatus_to_exitcode(status), text, int(ran.group(1)) if ran else 0, time.monotonic() - start
- 
- 
--def fork_all(found, jobs):
-+def fork_all(units, jobs):
-     """`run_all` with one forked child per module: same scheduling, no interpreter or common-import startup."""
-     start = time.monotonic()
--    failed, tests, times = [], 0, []
--    pending, running = list(found), {}
-+    tally = Tally(units)
-+    pending, running = list(units), {}
-     try:
-         while pending or running:
-             while pending and len(running) < jobs:
--                handle = spawn(pending.pop(0)[0])
-+                handle = spawn(*pending.pop(0))
-                 running[handle[0]] = handle
-             pid, status = os.wait()
-             handle = running.pop(pid)
--            name, code, output, ran, seconds = finish(handle, status)
--            tests += ran
--            report(name, code, output, ran, seconds, failed, times)
-+            tally.add(finish(handle, status))
-     except BaseException:
-         for pid, _name, _start, output in running.values():
-             output.close()
-@@ -173,19 +251,18 @@ def fork_all(found, jobs):
-                 pass
-             os.waitpid(pid, 0)
-         raise
--    return summarize(found, jobs, start, tests, times, failed)
-+    return summarize(len(tally.waiting), jobs, start, tally.tests, tally.times, tally.failed)
- 
- 
- def main():
-     parser = argparse.ArgumentParser(description=__doc__)
-     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="modules at a time (default: every core)")
-     args = parser.parse_args()
--    # The biggest files first, so a long module doesn't start last and finish alone.
--    found = sorted(modules(ROOT / "tests"), key=lambda module: (-module[1].stat().st_size, module[0]))
-+    units = schedule(list(modules(ROOT / "tests")), json.loads(SECONDS.read_text()))
-     if hasattr(os, "fork"):
-         preload()
--        return fork_all(found, args.jobs)
--    return run_all(found, args.jobs)
-+        return fork_all(units, args.jobs)
-+    return run_all(units, args.jobs)
- 
- 
- if __name__ == "__main__":
-diff --git a/tools/ci/unittest_seconds.json b/tools/ci/unittest_seconds.json
-new file mode 100644
-index 00000000..6a986152
---- /dev/null
-+++ b/tools/ci/unittest_seconds.json
-@@ -0,0 +1,73 @@
-+{
-+ "test_daily_rows_coverage": 76.1,
-+ "test_ci_sealed_cache": 40.7,
-+ "test_parity_runner": 36.8,
-+ "test_check_process_tests": 36.4,
-+ "test_density_parity": 18.4,
-+ "test_experience_orb_merge": 15.1,
-+ "test_game_home": 12.6,
-+ "test_compile_lock": 12.0,
-+ "test_parity_main": 10.5,
-+ "test_build_times": 9.5,
-+ "test_frame_identity": 8.1,
-+ "test_port_ledger": 8.0,
-+ "test_repository_hygiene": 7.9,
-+ "test_pre_push": 7.6,
-+ "test_check_security_review": 6.2,
-+ "test_ci_xvfb": 6.2,
-+ "test_install_sh_signature": 5.9,
-+ "test_check_public_tree": 5.7,
-+ "test_preparation_step": 5.6,
-+ "test_compute_fog_color_hook": 5.4,
-+ "test_ci_test_scope": 5.2,
-+ "test_ci_failure_visibility": 5.1,
-+ "test_ci_runners": 5.1,
-+ "test_mod_api_struct_kinds": 5.1,
-+ "test_ignored_test_completion": 4.6,
-+ "test_nightly": 4.6,
-+ "test_hotspots_carry": 4.5,
-+ "test_parity_harness_sources": 4.5,
-+ "test_pr_ready": 4.4,
-+ "test_nightly_set": 4.2,
-+ "test_render_fog_hook": 4.2,
-+ "test_public_table_history": 3.9,
-+ "test_rust_toolchain_guards": 3.8,
-+ "test_ci_fetch_vanilla_data": 3.7,
-+ "test_ci_source_mtimes": 3.7,
-+ "test_profile_shared_json_measurements": 3.3,
-+ "test_mod_dispatch_initialization": 3.1,
-+ "test_check_game_boot_tests": 3.0,
-+ "test_compare_prepare_contract": 3.0,
-+ "test_mod_api_boundary": 2.9,
-+ "test_geometry_parity": 2.7,
-+ "test_item_ability_boundary": 2.6,
-+ "test_oracle_harness_logs": 2.4,
-+ "test_compute_fov_hook": 2.3,
-+ "test_process_tree": 2.3,
-+ "test_compare_prepare_work": 2.1,
-+ "test_launcher_workflow": 1.9,
-+ "test_prebuilt_game": 1.8,
-+ "test_thread_probe": 1.8,
-+ "test_exploration_map_generation": 1.7,
-+ "test_l10n_merge_guard": 1.7,
-+ "test_lab": 1.7,
-+ "test_noise_parity": 1.7,
-+ "test_check_layers": 1.6,
-+ "test_ci_check_warnings": 1.5,
-+ "test_git_slim": 1.5,
-+ "test_optional_release_assets": 1.5,
-+ "test_check_addresses": 1.4,
-+ "test_port_report": 1.4,
-+ "test_rust_parity": 1.4,
-+ "test_ci_test_compile_lock": 1.3,
-+ "test_merge_command": 1.3,
-+ "test_net_capture": 1.3,
-+ "test_parity_changed_files_cli": 1.3,
-+ "test_api_scaffold": 1.2,
-+ "test_cache_saves": 1.2,
-+ "test_recursive_wire": 1.2,
-+ "test_ci_rust_changes": 1.1,
-+ "test_network_guard": 1.1,
-+ "test_check_health": 1.0,
-+ "test_parity": 1.0
-+}
