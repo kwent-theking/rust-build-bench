@@ -40,6 +40,7 @@ import ab
 sys.path.insert(0, str(ab.HERE.parent / "report"))
 from build_report import speedup  # noqa: E402
 
+TARGET_FLAGS = re.compile(r"CARGO_TARGET_\w+_RUSTFLAGS")
 CLEAR_GAIN = 1.02  # the low end of the 95 % range must be above this for a change to stay
 CLEAR_LOSS = 0.98
 CLEAR_RAM_GAIN = 1.10
@@ -119,7 +120,9 @@ def flag_place(project: Path) -> str:
         return "env"
     target, build = (ask(project, "-Zunstable-options", "config", "get", "--format", "json-value", key,
                          env={"RUSTC_BOOTSTRAP": "1"}) for key in ("target", "build.rustflags"))
-    if not target or '"rustflags"' not in target:
+    # Cargo does not list these variables in its config, but they count as the target's flags.
+    from_environment = any(TARGET_FLAGS.fullmatch(name) for name in os.environ)
+    if not from_environment and (not target or '"rustflags"' not in target):
         return "build.rustflags"
     if build:
         raise SystemExit("the project has flags both in build.rustflags and for a target: cargo would drop one of "
