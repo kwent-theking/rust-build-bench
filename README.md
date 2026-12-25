@@ -8,7 +8,7 @@ built (less debug information) are tried only with `--allow-output-changes`. No 
 
 ## Quick start, locally
 
-You need Python 3, git, Rust, and a project with an up-to-date `Cargo.lock`. From this folder:
+You need Python 3.10 or newer, git, Rust, and a project with an up-to-date `Cargo.lock`. From this folder:
 
 ```
 python bench/buildbench.py path/to/project --name myproject
@@ -25,6 +25,10 @@ Useful options:
 | `--runs 5` | measured runs per side, at least 3 |
 | `--minutes 300` | start no new pair of runs after this long |
 | `--only no-incremental,mold` | try only these changes |
+| `--build-minutes 60` | end a build that takes longer, with all it started, and drop its change; without it the limit is `--minutes` |
+| `--resume` | go on with a stopped run of the same name; what it decided is not measured again |
+
+`--resume` refuses when the source, command, states, runs, touched file, compiler flags, cargo or machine changed.
 
 Raw measurements and verdicts go to `bench/results/`. `python report/build_report.py --results FOLDER
 --verdicts FOLDER/myproject.verdicts.json --out page.html` turns one project's results into one HTML page.
@@ -49,7 +53,10 @@ test result, check the passed count and exit code: tests that fail the same way 
 ## Cold, warm, A and B
 
 - **Cold**: the build folder is emptied first. Dependencies are already downloaded.
-- **Warm**: the project was built, then one source file was touched and it is built again.
+- **Warm**: the project was built, then one source file was touched and it is built again. If that compiles nothing, the
+  run stops and asks for another `--touch`.
+- Both sides get a build folder of their own, also when the project sets `build.build-dir`, and a compiler cache such as
+  sccache is switched off: otherwise a cold build would not compile.
 - **A** is the project with the changes kept so far. **B** is A plus one more change. Both run on the same machine in
   alternating order (A B, B A, ...), so a slow machine affects both alike.
 
@@ -58,8 +65,8 @@ test result, check the passed count and exit code: tests that fail the same way 
 For each state, the tool divides A's median time by B's and computes a 95 % bootstrap range. A change is kept only if,
 in at least one state, the low end of the range is above 1.02, and in no state the high end is below 0.98. A change that is no faster is also kept when its peak memory is
 clearly at least 1.10 times lower and it costs no measurable time. Peak memory is what the whole machine used above its
-level before the build, sampled ten times a second; on macOS it is not measured. A failed
-build, or too few runs, means it is dropped. At the end everything kept is compared with the untouched project, and the
+level before the build, sampled ten times a second; on macOS it is not measured. A build that
+fails twice, or takes too long, means it is dropped; one that failed once and then worked, or too few runs, means it is not decided. At the end everything kept is compared with the untouched project, and the
 tests run both ways and must give the same results.
 
 ## Limits
