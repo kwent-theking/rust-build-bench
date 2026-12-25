@@ -2,7 +2,7 @@
   "id": "python-tests",
   "title": "verify: Python tests",
   "part": "verify (tree and Python tests)",
-  "change": "Faster Rust source scanner, files scanned once where possible, test modules started by measured time and the slowest one split by test class",
+  "change": "The Rust test inventory parses each file once and reads its targets on every core; function scanning in the CI checks no longer walks character by character",
   "covers": [
     {
       "workflow": "checks",
@@ -40,5 +40,5 @@
     }
   },
   "same": [],
-  "same_why": "The step writes no files and its log holds timings and a completion order that differ between runs. Compare the 'Ran N tests in M modules' line of the two sides in results/python-tests.log: B has the tests of A plus the ones the branch adds, and no FAILED line."
+  "same_why": "The step writes no files and its log holds timings and a completion order that differ between runs. Compare the 'Ran N tests in M groups' line of the two sides in results/python-tests.log: B has the tests of A plus the ones the branch adds, and no FAILED line."
 }

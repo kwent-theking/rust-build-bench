@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: horizon-rust/horizon
-          ref: 43bfa33e557b638056b6462a778194a79cb4a516
+          ref: bdd50bd92f72930894cb415ffd5a81c58a33e478
           path: ab-python/A
           fetch-depth: 0
           filter: blob:none
@@ -53,7 +53,7 @@ jobs:
         if: always()
         run: |
           grep -hE "^Ran [0-9]+ tests in|^FAILED|^Slowest" results/*.log | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -hoE "^Ran [0-9]+ tests in [0-9]+ modules" results/*.log | sort | uniq -c
+          grep -hoE "^Ran [0-9]+ tests in [0-9]+ groups" results/*.log | sort | uniq -c
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
