@@ -40,5 +40,5 @@
     }
   },
   "same": [],
-  "same_why": "The step writes no files and its log holds timings and a completion order that differ between runs. Compare the 'Ran N tests in M modules' line of the two sides in results/python-tests.log: B has the tests of A plus the ones the branch adds, and no FAILED line."
+  "same_why": "The step writes no files and its log holds timings and a completion order that differ between runs. Compare the 'Ran N tests in M groups' line of the two sides in results/python-tests.log: B has the tests of A plus the ones the branch adds, and no FAILED line."
 }

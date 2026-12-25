@@ -53,7 +53,7 @@ jobs:
         if: always()
         run: |
           grep -hE "^Ran [0-9]+ tests in|^FAILED|^Slowest" results/*.log | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -hoE "^Ran [0-9]+ tests in [0-9]+ modules" results/*.log | sort | uniq -c
+          grep -hoE "^Ran [0-9]+ tests in [0-9]+ groups" results/*.log | sort | uniq -c
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
