@@ -322,6 +322,15 @@ class Sturdy(Folder):
             self.bench("--only", "no-incremental")
         self.assertEqual(self.bench("--only", "no-incremental", "--minutes", "0")[0], 0)
 
+    def test_folders_of_someone_else_are_not_emptied(self) -> None:
+        mine = self.folder / "documents" / "B" / "thesis.txt"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("years of work", encoding="utf-8")
+        for _ in range(2):  # refusing must not leave the mark that would let the next run through
+            with self.assertRaisesRegex(SystemExit, "holds files"):
+                self.bench("--only", "no-incremental", "--work", str(self.folder / "documents"))
+        self.assertEqual(mine.read_text(encoding="utf-8"), "years of work")
+
     def test_a_row_after_a_cut_off_line_is_not_lost(self) -> None:
         file = self.folder / "x.jsonl"
         file.write_text('{"a": 1}\n{"a": 2, "b', encoding="utf-8")

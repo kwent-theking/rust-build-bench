@@ -30,6 +30,9 @@ Useful options:
 
 `--resume` refuses when the source, command, states, runs, touched file, compiler flags, cargo or machine changed.
 
+Measuring a project runs its build scripts, macros and tests as you, with your environment variables. Measure code you do
+not trust only on a machine without secrets.
+
 Raw measurements and verdicts go to `bench/results/`. `python report/build_report.py --results FOLDER
 --verdicts FOLDER/myproject.verdicts.json --out page.html` turns one project's results into one HTML page.
 

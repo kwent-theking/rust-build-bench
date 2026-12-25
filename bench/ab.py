@@ -230,9 +230,17 @@ def add_row(path: Path, row: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def alone(folder: Path) -> Iterator[None]:
-    """Only one measurement at a time in a work folder: two would delete each other's builds."""
+    """Only one measurement at a time in a work folder: two would delete each other's builds.
+
+    The side folders in it get emptied, so ones that this tool did not make (it leaves the lock file) are refused."""
     folder.mkdir(parents=True, exist_ok=True)
-    with (folder / "in-use.lock").open("a+b") as file:  # the system lets go of the lock when this process ends
+    lock = folder / "in-use.lock"
+    if not lock.exists():
+        for side in (folder / name for name in SIDES):
+            if os.path.lexists(side) and (not side.is_dir() or any(side.iterdir())):
+                raise SystemExit(f"{side} holds files this tool may not have made, and it would delete them: "
+                                 "pass another --work, or delete that folder yourself")
+    with lock.open("a+b") as file:  # the system lets go of the lock when this process ends
         try:
             if os.name == "nt":
                 import msvcrt
