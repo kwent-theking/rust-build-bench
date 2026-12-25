@@ -4,11 +4,13 @@
 """
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,9 +36,9 @@ CHANGE = {change.id: change for change in buildbench.CHANGES}
 RUN = ab.run
 
 
-def declared_time(command: list[str], env: dict[str, str], cwd: Path, log: Path) -> tuple[float, int]:
+def declared_time(command: list[str], env: dict[str, str], cwd: Path, log: Path, limit: float | None = None) -> tuple[float, int]:
     """Run the fake cargo, but take the time it declares: the clock is too noisy on a busy machine."""
-    taken, status = RUN(command, env, cwd, log)
+    taken, status = RUN(command, env, cwd, log, limit)
     built = Path(env["CARGO_TARGET_DIR"]) / "built"
     return (float(built.read_text(encoding="utf-8")) if "build" in command and not status else taken), status
 
@@ -250,6 +252,224 @@ class Runs(Folder):
         self.assertIsNone(self.verdicts()["parallel-front-end"]["kept"])
         self.assertFalse((self.results / "demo.jsonl").exists())
         self.assertEqual(len(list(self.results.glob("*.old"))), 1)
+
+
+class Sturdy(Folder):
+    """What a long run must survive, and what must stop it before it measures the wrong thing."""
+
+    def python(self, code: str, limit: float | None = None) -> tuple[float, int]:
+        return ab.run([sys.executable, "-I", "-S", "-c", code], dict(os.environ), self.folder, self.folder / "log", limit)
+
+    def test_a_program_that_is_missing_is_a_failed_run(self) -> None:
+        self.assertEqual(ab.run(["no-such-program"], dict(os.environ), self.folder, self.folder / "log")[1],
+                         ab.NOT_STARTED)
+        self.assertIn("cannot be started", (self.folder / "log").read_text(encoding="utf-8"))
+
+    def test_a_build_over_the_limit_ends_with_all_it_started(self) -> None:
+        beat = self.folder / "beat"
+        child = f"import time\nwhile True:\n    open({str(beat)!r}, 'a').write('x')\n    time.sleep(.02)"
+        taken, status = self.python(f"import subprocess, sys; subprocess.run([sys.executable, '-I', '-S', '-c', {child!r}])",
+                                    limit=1.5)
+        self.assertEqual(status, ab.TOO_LONG)
+        self.assertLess(taken, 15)
+        self.assertTrue(beat.exists(), "the grandchild never ran, so this proves nothing")
+        size = beat.stat().st_size
+        time.sleep(.3)
+        self.assertEqual(beat.stat().st_size, size, "the grandchild is still running")
+
+    def test_a_limit_leaves_a_quick_command_alone(self) -> None:
+        self.assertEqual(self.python("raise SystemExit(5)", limit=60)[1], 5)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGTERM to send")
+    def test_ending_the_tool_ends_its_build(self) -> None:
+        beat = self.folder / "beat"
+        child = f"import time\nwhile True:\n    open({str(beat)!r}, 'a').write('x')\n    time.sleep(.02)"
+        code = (f"import sys, os; sys.path.insert(0, {str(ROOT / 'bench')!r}); import ab; from pathlib import Path\n"
+                f"ab.prepare_process(); ab.run([sys.executable, '-c', {child!r}], dict(os.environ), Path('.'), Path('log'))")
+        tool = subprocess.Popen([sys.executable, "-c", code], cwd=self.folder)
+        end = time.monotonic() + 30
+        while not beat.exists() and time.monotonic() < end:
+            time.sleep(.02)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(30), 128 + signal.SIGTERM)
+        size = beat.stat().st_size
+        time.sleep(.3)
+        self.assertEqual(beat.stat().st_size, size, "the build is still running")
+
+    def test_read_only_files_are_emptied(self) -> None:
+        file = self.folder / "work" / "deep" / "file"
+        file.parent.mkdir(parents=True)
+        file.write_text("x", encoding="utf-8")
+        file.chmod(0o444)
+        ab.empty(self.folder / "work")
+        self.assertEqual(list((self.folder / "work").iterdir()), [])
+
+    def test_a_file_in_use_for_a_moment_does_not_stop_a_run(self) -> None:
+        real, calls = shutil.rmtree, []
+
+        def busy(*args: Any, **options: Any) -> None:
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError("in use")
+            real(*args, **options)
+
+        with mock.patch.object(shutil, "rmtree", busy), mock.patch.object(time, "sleep"):
+            ab.empty(self.project)
+        self.assertEqual((len(calls), list(self.project.iterdir())), (3, []))
+
+    def test_one_measurement_at_a_time(self) -> None:
+        with ab.alone(self.folder / "work"), self.assertRaisesRegex(SystemExit, "another measurement"):
+            self.bench("--only", "no-incremental")
+        self.assertEqual(self.bench("--only", "no-incremental", "--minutes", "0")[0], 0)
+
+    def test_folders_of_someone_else_are_not_emptied(self) -> None:
+        mine = self.folder / "documents" / "B" / "thesis.txt"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("years of work", encoding="utf-8")
+        for _ in range(2):  # refusing must not leave the mark that would let the next run through
+            with self.assertRaisesRegex(SystemExit, "holds files"):
+                self.bench("--only", "no-incremental", "--work", str(self.folder / "documents"))
+        self.assertEqual(mine.read_text(encoding="utf-8"), "years of work")
+
+    def test_a_row_after_a_cut_off_line_is_not_lost(self) -> None:
+        file = self.folder / "x.jsonl"
+        file.write_text('{"a": 1}\n{"a": 2, "b', encoding="utf-8")
+        ab.add_row(file, {"a": 3})
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual([row["a"] for row in build_report.rows.lines(file)], [1, 3])
+        self.assertIn("line 2", said.getvalue())
+
+    def test_the_hash_of_outputs_stays_the_same(self) -> None:
+        big = os.urandom(3 << 20) + b"end"  # more than one piece
+        (self.folder / "big").write_bytes(big)
+        expected = hashlib.sha256(f"big\0{len(big)}\0".encode() + big).hexdigest()
+        self.assertEqual(ab.fingerprint([str(self.folder / "big")], []), (expected, 1, len(big)))
+
+    def test_every_build_gets_its_own_build_dir_and_no_compiler_cache(self) -> None:
+        seen = []
+
+        def look(command: list[str], env: dict[str, str], *_: Any) -> tuple[float, int]:
+            seen.append((Path(env["CARGO_TARGET_DIR"]).name, env["CARGO_BUILD_BUILD_DIR"] == env["CARGO_TARGET_DIR"],
+                         env.get("RUSTC_WRAPPER")))
+            return 1.0, 0
+
+        for wrapper, expected in (("/usr/bin/sccache", ""), ("my-wrapper", None)):
+            seen.clear()
+            env = {"FAKE_CONFIG": json.dumps({"build.rustc-wrapper": wrapper}), "CARGO_BUILD_BUILD_DIR": "elsewhere"}
+            with mock.patch(__name__ + ".declared_time", look):
+                _, said = self.bench("--only", "no-incremental", env=env)
+            self.assertEqual(set(seen), {("A", True, expected), ("B", True, expected)})
+            self.assertEqual("switched off" in said, expected == "")
+
+    def test_a_warm_build_that_compiles_nothing_stops_the_run(self) -> None:
+        line = ("--only", "no-incremental", "--states", "warm")
+        with self.assertRaisesRegex(SystemExit, "compiled nothing"):
+            self.bench(*line, env={"FAKE_SAY": "    Finished `dev` profile in 0.01s"})
+        self.assertEqual(self.bench(*line, env={"FAKE_SAY": "   Compiling demo\n    Finished `dev` profile"})[0], 0)
+
+    def test_one_failure_of_a_build_that_works_decides_nothing(self) -> None:
+        fail = self.folder / "fail"
+        for position in (0, 1):  # A builds first, then B
+            builds = []
+
+            def build(*args: Any, **options: Any) -> tuple[float, int]:
+                if len(builds) == position:
+                    fail.touch()
+                builds.append(1)
+                return declared(*args, **options)
+
+            declared = declared_time
+            with mock.patch(__name__ + ".declared_time", build):
+                self.bench("--only", "parallel-front-end", env={"FAKE_FAIL_ONCE": str(fail)})
+            verdict = self.verdicts()["parallel-front-end"]
+            self.assertIsNone(verdict["kept"])
+            self.assertIn("failed once and then worked", verdict["why"])
+
+    def test_a_build_that_always_fails_without_the_change_stops_the_run(self) -> None:
+        with mock.patch(__name__ + ".declared_time", lambda *_: (1.0, 101)), \
+                self.assertRaisesRegex(SystemExit, "fails even without"):
+            self.bench("--only", "no-incremental")
+
+    def test_a_hanging_change_is_dropped_without_a_second_try(self) -> None:
+        sides = []
+
+        def build(command: list[str], env: dict[str, str], *_: Any) -> tuple[float, int]:
+            sides.append(Path(env["CARGO_TARGET_DIR"]).name)
+            return 1.0, ab.TOO_LONG if sides[-1] == "B" else 0
+
+        with mock.patch(__name__ + ".declared_time", build):
+            self.bench("--only", "no-incremental")
+        self.assertEqual(sides, ["A", "B"])
+        self.assertIn("takes too long", self.verdicts()["no-incremental"]["why"])
+
+    def test_resume_measures_only_what_was_not_decided(self) -> None:
+        line = ("--only", "no-incremental,parallel-front-end", "--states", "cold", "--tests", "")
+        real = buildbench.Bench.measure
+
+        def killed(bench: Any, name: str, *args: Any, **options: Any) -> tuple[bool | None, str]:
+            if name == "parallel-front-end":
+                ab.add_row(bench.file, {**self.rows()[0], "experiment": name})  # it had begun
+                raise KeyboardInterrupt
+            return real(bench, name, *args, **options)
+
+        with mock.patch.object(buildbench.Bench, "measure", killed), self.assertRaises(KeyboardInterrupt):
+            self.bench(*line)
+        before = self.rows()
+        self.assertEqual(set(self.verdicts()), {"no-incremental"})
+        _, said = self.bench(*line, "--resume")
+        self.assertIn("Going on after: no-incremental", said)
+        self.assertEqual(self.rows()[:6], before[:6])
+        self.assertEqual([row["experiment"] for row in self.rows()],
+                         ["no-incremental"] * 6 + ["parallel-front-end"] * 6 + ["everything"] * 6)
+        self.assertEqual({name: verdict["kept"] for name, verdict in self.verdicts().items()},
+                         {"no-incremental": False, "parallel-front-end": True, "everything": True})
+        self.assertEqual(len(list(self.results.glob("demo.jsonl.*.old"))), 1)
+        # A kept change of the earlier run is part of what later ones are compared with.
+        _, said = self.bench(*line, "--resume")
+        self.assertIn("What helped", said)
+        self.assertEqual(len(self.rows()), 18)
+
+    def test_resume_refuses_another_measurement(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "no earlier run"):
+            self.bench("--resume")
+        self.bench("--only", "no-incremental", "--states", "cold")
+        before = self.rows()
+        for args, env, named in ((("--runs", "4"), {}, "runs"), (("--states", "warm"), {}, "states"),
+                                 (("--states", "cold"), {"FAKE_VERSION": "cargo 2"}, "cargo")):
+            with self.assertRaisesRegex(SystemExit, f"different are: .*{named}"):
+                self.bench("--states", "cold", *args, "--resume", env=env)
+        self.assertEqual(self.rows(), before)
+
+    def test_changes_that_say_nothing_new_are_not_measured(self) -> None:
+        _, said = self.bench("--only", "no-incremental", env={"CARGO_INCREMENTAL": "0"})
+        self.assertIn("not tried (the same", said)
+        self.assertEqual(self.verdicts(), {})
+        eight = CHANGE["threads-as-cores"]._replace(rustflags=("-Zthreads=8",))
+        changes = (CHANGE["parallel-front-end"], eight)
+        for keep in (True, False):
+            with mock.patch.object(buildbench, "CHANGES", changes), \
+                    mock.patch.object(buildbench.Bench, "measure", lambda *_, **__: (keep, "Said.")):
+                self.bench("--tests", "")
+            self.assertNotIn("threads-as-cores", self.verdicts())
+
+    def test_a_stopped_write_leaves_the_old_file(self) -> None:
+        file = self.folder / "x.json"
+        ab.write_whole(file, "old")
+        with mock.patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            ab.write_whole(file, "new")
+        self.assertEqual(file.read_text(encoding="utf-8"), "old")
+        self.assertEqual(list(self.folder.glob("*.tmp")), [])
+
+    def test_bad_input_is_explained(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "no network"):
+            self.bench(env={"FAKE_NO_FETCH": "1"})
+        with self.assertRaisesRegex(SystemExit, "cannot be started"):
+            self.bench(env={"BENCH_CARGO": "no-such-program"})
+        for args in (("--command", ""), ("--command", "build --target-dir=x"), ("--tests", "test --target-dir x"),
+                     ("--minutes", "-1"), ("--build-minutes", "-1"), ("--runs", "2")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                self.bench(*args)
+            self.assertEqual(stopped.exception.code, 2, args)
 
 
 def measured(experiment: str, seconds: dict[str, float], title: str = "A change") -> list[dict[str, Any]]:

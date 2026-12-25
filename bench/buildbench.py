@@ -7,7 +7,7 @@ It tries known speed-ups one at a time, the simple ones first. For each, A is th
 B is A with one more change. Both build in turn on this machine (A B, B A, ...). A change stays only when it is clearly
 faster, or clearly needs less memory, in one state and slows down none. At the end everything kept runs against the untouched project, and
 the project's tests run both ways and must give the same results. Results of an earlier run under the same name are
-set aside as *.old.
+set aside as *.old; with --resume, a run that was stopped goes on after the last change it decided.
 
 To save time, a change that is no faster and no lighter after three pairs of runs is not measured further in that state, and one that
 is clearly slower in a state is not tried in the others. Neither happens to the final comparison of everything kept, and
@@ -23,6 +23,7 @@ touched. Changes that alter what is built (less debug information, other optimis
 import argparse
 import collections
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,7 @@ import ab
 
 sys.path.insert(0, str(ab.HERE.parent / "report"))
 from build_report import speedup  # noqa: E402
+from rows import lines as read_rows  # noqa: E402  (build_report adds its folder)
 
 TARGET_FLAGS = re.compile(r"CARGO_TARGET_\w+_RUSTFLAGS")
 CLEAR_GAIN = 1.02  # the low end of the 95 % range must be above this for a change to stay
@@ -49,6 +51,8 @@ EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
 # Cargo names a library's kind by its crate types, so one with `crate-type = ["cdylib", "rlib"]` is not called "lib".
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+CACHING_WRAPPERS = {"sccache", "ccache", "cachepot", "kache"}
+FINISHED, COMPILED = re.compile(rb"\bFinished\b"), re.compile(rb"\b(?:Compiling|Checking|Documenting)\b")
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 
 
@@ -95,19 +99,47 @@ CHANGES = (
 
 
 class BuildFailed(Exception):
-    def __init__(self, side: str) -> None:
+    def __init__(self, side: str, status: int) -> None:
         super().__init__(side)
         self.side = side
+        self.status = status
 
 
 def cargo() -> list[str]:
     return shlex.split(os.environ.get("BENCH_CARGO", "cargo"), posix=True)
 
 
-def ask(project: Path, *words: str, env: dict[str, str] | None = None) -> str | None:
-    done = subprocess.run([*cargo(), *words], cwd=project, capture_output=True, text=True, encoding="utf-8",
-                          env={**os.environ, **(env or {})})
+def ask(project: Path, *words: str, env: dict[str, str] | None = None, needed: str = "") -> str | None:
+    """What cargo answers, or None when it fails; `needed` says what cannot go on without the answer."""
+    try:
+        done = subprocess.run([*cargo(), *words], cwd=project, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env={**os.environ, **(env or {})})
+    except OSError as error:
+        raise SystemExit(f"cargo cannot be started: {error}") from None
+    if done.returncode and needed:
+        raise SystemExit(f"{needed}\n{done.stderr.strip()}")
     return done.stdout if done.returncode == 0 else None
+
+
+def caching_wrapper(project: Path) -> str:
+    """The compiler cache cargo is told to use, or "": with one, a cold build would not compile."""
+    for name in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
+        if name in os.environ:
+            found = os.environ[name]
+            break
+    else:
+        found = json.loads(ask(project, "-Zunstable-options", "config", "get", "--format", "json-value",
+                               "build.rustc-wrapper", env={"RUSTC_BOOTSTRAP": "1"}) or '""')
+    return found if isinstance(found, str) and Path(found).stem.lower() in CACHING_WRAPPERS else ""
+
+
+def source_state(project: Path) -> str:
+    """The commit, and a hash of what was changed since, so that a resumed run cannot mix two versions."""
+    try:
+        changed = subprocess.run(["git", "-C", str(project), "diff", "HEAD", "--", "."], capture_output=True).stdout
+    except OSError:
+        changed = b""
+    return ab.commit(project) + (f"+{hashlib.sha256(changed).hexdigest()[:16]}" if changed else "")
 
 
 def flag_place(project: Path) -> str:
@@ -144,10 +176,8 @@ def settings(changes: list[Change], place: str) -> tuple[list[str], dict[str, st
 
 def source_to_touch(project: Path) -> Path:
     """The first library that a plain cargo command builds, or else the first program."""
-    text = ask(project, "metadata", "--no-deps", "--format-version", "1")
-    if text is None:
-        raise SystemExit(f"{project}: cargo cannot read this project")
-    found = json.loads(text)
+    found = json.loads(ask(project, "metadata", "--no-deps", "--format-version", "1",
+                           needed=f"{project}: cargo cannot read this project"))
     members = found.get("workspace_default_members")
     targets = [target for package in found["packages"] if not members or package.get("id") in members
                for target in package["targets"]]
@@ -165,6 +195,9 @@ class Bench:
         self.place = flag_place(self.project)
         self.touch = args.touch.resolve() if args.touch else source_to_touch(self.project)
         self.ends = time.monotonic() + args.minutes * 60
+        self.limit = (args.build_minutes or args.minutes) * 60 or None
+        self.commit, self.machine = ab.commit(self.project), ab.machine()
+        self.wrapper = caching_wrapper(self.project)
         self.log = args.results / f"{args.name}.log"
         self.file = args.results / f"{args.name}.jsonl"
         self.spent: collections.Counter[str] = collections.Counter()
@@ -176,8 +209,25 @@ class Bench:
         config, env = settings(changes, self.place)
         folder = self.args.work / side
         first, *rest = shlex.split(command)
-        return ab.run([*cargo(), first, *config, *rest],
-                      {**os.environ, **env, "CARGO_TARGET_DIR": str(folder.resolve())}, self.project, self.log)
+        # A project can keep its compiled files in a build.build-dir of its own; there a cold build would find them all.
+        place = str(folder.resolve())
+        env |= {"CARGO_TARGET_DIR": place, "CARGO_BUILD_BUILD_DIR": place}
+        if self.wrapper:
+            env["RUSTC_WRAPPER"] = ""
+        return ab.run([*cargo(), first, *config, *rest], {**os.environ, **env}, self.project, self.log, self.limit)
+
+    def log_size(self) -> int:
+        return self.log.stat().st_size if self.log.exists() else 0
+
+    def check_compiled(self, since: int) -> None:
+        if self.log_size() <= since:
+            return
+        with self.log.open("rb") as file:
+            file.seek(since)
+            said = file.read()
+        if FINISHED.search(said) and not COMPILED.search(said):
+            raise SystemExit(f"the warm build compiled nothing after {self.touch} was touched, so it measures nothing: "
+                             "pass --touch with a file that the command compiles")
 
     def compare(self, name: str, title: str, change: str, state: str, sides: dict[str, list[Change]], early: bool,
                 measured: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -192,9 +242,10 @@ class Bench:
             for side, changes in sides.items():
                 if self.fresh.get(side) == tuple(changes):
                     continue
+                self.fresh.pop(side, None)
                 ab.empty(self.args.work / side)
-                if self.build(side, changes, self.args.command)[1]:
-                    raise BuildFailed(side)
+                if status := self.build(side, changes, self.args.command)[1]:
+                    raise BuildFailed(side, status)
             self.spent["preparing"] += time.perf_counter() - began
         rows, stopped = list(measured), False
         for position, (block, side) in list(enumerate(ab.order(self.args.runs)))[len(rows):]:
@@ -213,18 +264,20 @@ class Bench:
                 ab.empty(self.args.work / side)
             ram, started = ab.free_ram_mb(), dt.datetime.now(dt.timezone.utc)
             self.spent["preparing"] += time.perf_counter() - began
+            logged = self.log_size()
             with ab.RamPeak() as peak:
                 taken, status = self.build(side, sides[side], self.args.command)
             self.spent["measuring"] += taken
+            if state == "warm" and not status:
+                self.check_compiled(logged)
             row = {"schema": ab.SCHEMA, "project": self.args.name, "experiment": name, "title": title,
                    "part": self.args.command, "change": change, "covers": [], "state": state, "batch": self.batch,
-                   "commit": ab.commit(self.project), "machine": ab.machine(), "link": os.environ.get("AB_LINK", ""),
+                   "commit": self.commit, "machine": self.machine, "link": os.environ.get("AB_LINK", ""),
                    "block": block, "position": position, "side": side, "started": started.isoformat(timespec="seconds"),
                    "seconds": round(taken, 3), "status": status, "free_ram_mb": ram, "ram_mb": peak.used_mb}
-            with self.file.open("a", encoding="utf-8", newline="\n") as file:
-                file.write(json.dumps(row) + "\n")
+            ab.add_row(self.file, row)
             if status:
-                raise BuildFailed(side)
+                raise BuildFailed(side, status)
             if state == "cold":
                 self.fresh[side] = tuple(sides[side])  # a copy: the list of kept changes grows later
             rows.append(row)
@@ -254,9 +307,16 @@ class Bench:
                     results[state] = self.compare(name, title, change, state, sides, False, results[state]["rows"])
                 keep, why = judge([results.get(state) for state in states])
         except BuildFailed as failed:
+            # Hours of measuring must not end, nor a change be dropped, for one full disk or one file in use.
+            self.fresh.pop(failed.side, None)
+            if failed.status != ab.TOO_LONG:
+                ab.empty(self.args.work / failed.side)
+                if not self.build(failed.side, sides[failed.side], self.args.command)[1]:
+                    return None, f"Not measured: a build failed once and then worked, see {self.log.name}."
+            how = "takes too long" if failed.status == ab.TOO_LONG else "fails"
             if failed.side == "A":
-                raise SystemExit(f"the build fails even without the new change, see {self.log}") from None
-            return False, f"The build fails with this change, see {self.log.name}."
+                raise SystemExit(f"the build {how} even without the new change, see {self.log}") from None
+            return False, f"The build {how} with this change, see {self.log.name}."
         stopped = [state for state, result in results.items() if result and result["stopped"]]
         if keep is False and stopped:
             why += f" Stopped after {EARLY_PAIRS} pairs: no gain ({', '.join(stopped)})."
@@ -266,7 +326,7 @@ class Bench:
 
     def tests(self, side: str, changes: list[Change]) -> tuple[int, list[tuple[str, ...]]]:
         """Exit code and result lines of the project's own tests."""
-        before = self.log.stat().st_size if self.log.exists() else 0
+        before = self.log_size()
         began = time.perf_counter()
         self.fresh.pop(side, None)
         status = self.build(side, changes, self.args.tests)[1]
@@ -337,8 +397,35 @@ def judge(results: list[dict[str, Any] | None]) -> tuple[bool | None, str]:
     return True, " ".join(f"{word}: {', '.join(states)}." for word, states in found.items() if states)
 
 
+def no_effect(change: Change, kept: list[Change]) -> bool:
+    """Whether the kept changes and the environment already say all that this change says."""
+    env = {**os.environ, **dict(pair for one in kept for pair in one.env)}
+    config = {line for one in kept for line in one.config}
+    flags = {*os.environ.get("RUSTFLAGS", "").split(), *(flag for one in kept for flag in one.rustflags)}
+    return (all(env.get(name) == value for name, value in change.env) and config.issuperset(change.config)
+            and flags.issuperset(change.rustflags))
+
+
+def go_on(bench: Bench, saved: Path, about: Path, now: dict[str, Any]) -> dict[str, Any]:
+    """The verdicts of a stopped run. Rows of changes it did not decide are set aside: those are measured again."""
+    if not saved.exists() or not about.exists():
+        raise SystemExit(f"--resume: no earlier run called {bench.args.name} in {bench.args.results}")
+    then = json.loads(about.read_text(encoding="utf-8"))
+    if other := [key for key in now if then.get(key) != now[key]]:
+        raise SystemExit("--resume: this is not the same measurement any more, different are: " + ", ".join(
+            f"{key} ({then.get(key)} -> {now[key]})" for key in other))
+    verdicts = {name: verdict for name, verdict in json.loads(saved.read_text(encoding="utf-8")).items()
+                if verdict["kept"] is not None and name != "everything"}
+    if bench.file.exists():
+        rows = list(read_rows(bench.file))
+        decided = [row for row in rows if row["experiment"] in verdicts]
+        if len(decided) < len(rows):
+            shutil.copyfile(bench.file, bench.file.with_name(f"{bench.file.name}.{bench.batch}.old"))
+            ab.write_whole(bench.file, "".join(json.dumps(row) + "\n" for row in decided))
+    return verdicts
+
+
 def main() -> int:
-    began = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project", type=Path)
     parser.add_argument("--name", required=True, help="how the report calls the project")
@@ -349,15 +436,29 @@ def main() -> int:
     parser.add_argument("--only", default="", help="try only these changes, by id, comma separated")
     parser.add_argument("--touch", type=Path, help="the source file that a warm build finds changed")
     parser.add_argument("--minutes", type=float, default=300, help="start no new pair of runs after this long")
+    parser.add_argument("--build-minutes", type=float, default=0,
+                        help="end a build that takes longer and drop its change; 0 for as long as --minutes")
+    parser.add_argument("--resume", action="store_true", help="go on with a stopped run of this name")
     parser.add_argument("--allow-output-changes", action="store_true")
     parser.add_argument("--results", type=Path, default=ab.HERE / "results")
     parser.add_argument("--work", type=Path, default=ab.HERE / "work" / "buildbench")
     args = parser.parse_args()
+    if not args.project.is_dir():
+        parser.error(f"{args.project} is not a folder")
+    for name in ("command", "tests"):
+        words = shlex.split(getattr(args, name))
+        if not words and name == "command":
+            parser.error("--command is empty")
+        own = words[:words.index("--")] if "--" in words else words
+        if any(word.split("=")[0] == "--target-dir" for word in own):
+            parser.error(f"--{name} may not hold --target-dir: each side needs a build folder of its own")
+    if args.minutes < 0 or args.build_minutes < 0:
+        parser.error("minutes cannot be negative")
     if args.runs < 3:
         parser.error("--runs must be at least 3")
     if not re.fullmatch(r"\w[\w.-]*", args.name):
         parser.error("--name may hold only letters, digits, dots, dashes and underscores")
-    states = [state.strip() for state in args.states.split(",")]
+    states = list(dict.fromkeys(state.strip() for state in args.states.split(",")))
     if set(states) - set(STATES):
         parser.error(f"--states may hold only {' and '.join(STATES)}")
     only = set(filter(None, map(str.strip, args.only.split(","))))
@@ -366,25 +467,50 @@ def main() -> int:
     if args.touch and not args.touch.is_file():
         parser.error(f"--touch: {args.touch} is not a file")
     args.results.mkdir(parents=True, exist_ok=True)
-    if ask(args.project, "fetch", "--locked") is None:
-        raise SystemExit("cargo fetch --locked failed: the project needs a current Cargo.lock")
+    with ab.alone(args.work):
+        return measure_all(args, states, only)
+
+
+def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> int:
+    began = time.perf_counter()
+    ask(args.project, "fetch", "--locked", needed="cargo fetch --locked failed: the project needs a current Cargo.lock")
     bench = Bench(args)
+    if bench.wrapper:
+        print(f"{bench.wrapper} is switched off here: with a compiler cache, a cold build would not compile")
     saved = args.results / f"{args.name}.verdicts.json"
-    for old in (bench.file, saved):
-        if old.exists():
-            old.replace(old.with_name(f"{old.name}.{bench.batch}.old"))
+    about = args.results / f"{args.name}.run.json"
+    now = {"source": source_state(bench.project), "command": args.command, "states": states, "runs": args.runs,
+           "touch": str(bench.touch), "cargo": (ask(args.project, "-vV") or "").strip(), "machine": bench.machine,
+           "flags": os.environ.get("RUSTFLAGS")}
+    if args.resume:
+        verdicts = go_on(bench, saved, about, now)
+        print(f"Going on after: {', '.join(verdicts) or 'nothing decided yet'}")
+    else:
+        verdicts = {}
+        for old in (bench.file, saved):
+            if old.exists():
+                old.replace(old.with_name(f"{old.name}.{bench.batch}.old"))
+        ab.write_whole(about, json.dumps(now, indent=1))
 
     def save() -> None:
-        saved.write_text(json.dumps(verdicts, indent=1), encoding="utf-8")
+        ab.write_whole(saved, json.dumps(verdicts, indent=1))
 
-    kept: list[Change] = []
-    verdicts: dict[str, Any] = {}
+    save()
+    known = {change.id: change for change in CHANGES}
+    kept = [known[name] for name, verdict in verdicts.items() if verdict["kept"]]
+    tried: set[tuple[Any, ...]] = set()
     for change in CHANGES:
+        if change.id in verdicts:
+            continue
         if (only and change.id not in only) or sys.platform not in change.systems:
             continue
         if (change.alters_output and not args.allow_output_changes) or (change.needs and not shutil.which(change.needs)):
             print(f"{change.title}: not tried ({'changes the output' if change.alters_output else 'not installed'})")
             continue
+        if change[4:7] in tried or no_effect(change, kept):
+            print(f"{change.title}: not tried (the same as what was measured or is set already)")
+            continue
+        tried.add(change[4:7])
         print(change.title, flush=True)
         keep, why = bench.measure(change.id, change.title, change.why, states, {"A": kept, "B": [*kept, change]})
         verdicts[change.id] = {"kept": keep, "why": why}
@@ -398,7 +524,7 @@ def main() -> int:
         names = ", ".join(change.title for change in kept)
         keep, why = bench.measure("everything", "Everything kept together", names, states, {"A": [], "B": kept},
                                   final=True)
-        broken = why.startswith("The build fails")
+        broken = why.startswith(("The build fails", "The build takes too long"))
         if args.tests and not broken:
             same, said = bench.check_tests(kept)
             broken, why = not same, f"{why} {said}"
@@ -421,4 +547,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    ab.prepare_process()
     sys.exit(main())

@@ -8,6 +8,7 @@ import datetime as dt
 import gzip
 import json
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -52,13 +53,18 @@ def seconds(text: str | None) -> float | None:
 
 
 def lines(path: Path) -> Iterator[dict[str, Any]]:
-    """Every whole line of a .jsonl or .jsonl.gz file; a file still being written ends early instead of failing."""
+    """Every whole line of a .jsonl or .jsonl.gz file; a line cut off by a stopped run is named and left out."""
     opened = gzip.open(path, "rt", encoding="utf-8") if path.suffix == ".gz" else path.open(encoding="utf-8")
     with opened as file:
         try:
-            for line in file:
-                yield json.loads(line)
-        except (EOFError, json.JSONDecodeError):
+            for number, line in enumerate(file, 1):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    print(f"{path}: line {number} is not whole, left out", file=sys.stderr)
+                    continue
+                yield row
+        except EOFError:
             return
 
 
