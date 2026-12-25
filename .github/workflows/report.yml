@@ -25,14 +25,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # One artifact per project and runner. What is inside was written beside third-party code: it is only read as data.
+      # One artifact per project and runner, only from runs of this repository's own branches: a pull request from a fork
+      # can upload an artifact of any name. What is inside was written beside third-party code: it is only read as data.
       - name: Download the newest measurements of every project
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/measured" pages
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.expired | not) | select(.name | test("^bench-[A-Za-z0-9._-]+$")) | [.created_at, .name, .workflow_run.id] | @tsv' \
+            --jq '.artifacts[] | select(.expired | not) | select(.workflow_run.head_repository_id == .workflow_run.repository_id) | select(.name | test("^bench-[A-Za-z0-9._-]+$")) | [.created_at, .name, .workflow_run.id] | @tsv' \
             | sort -r | awk -F '\t' '!seen[$2]++' > "$RUNNER_TEMP/newest.tsv"
           while IFS=$'\t' read -r _ name run; do
             gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/measured/$name"
