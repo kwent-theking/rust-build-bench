@@ -119,6 +119,17 @@ class Parts(Folder):
             self.assertEqual(args, ["--config", f'{expected}=["-Zthreads=8"]'])
             self.assertNotIn("RUSTFLAGS", env)
 
+    def test_every_kind_of_library_can_be_touched(self) -> None:
+        for kind in (["lib"], ["cdylib", "rlib"], ["proc-macro"], ["bin"]):
+            with mock.patch.dict(os.environ, {"FAKE_KIND": json.dumps(kind)}):
+                self.assertEqual(buildbench.source_to_touch(self.project).name, "lib.rs")
+        with mock.patch.dict(os.environ, {"FAKE_KIND": '["example"]'}), self.assertRaises(SystemExit):
+            buildbench.source_to_touch(self.project)
+
+    def test_only_may_hold_spaces(self) -> None:
+        self.bench("--only", "no-incremental, parallel-front-end", "--minutes", "0")
+        self.assertEqual(set(self.verdicts()), {"no-incremental", "parallel-front-end"})
+
     def test_flags_in_both_config_places_stop(self) -> None:
         config = {"target": {"x": {"rustflags": ["-g"]}}, "build.rustflags": ["-Dwarnings"]}
         with mock.patch.dict(os.environ, {"FAKE_CONFIG": json.dumps(config)}), self.assertRaises(SystemExit):

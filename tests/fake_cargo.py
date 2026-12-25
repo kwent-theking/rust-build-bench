@@ -1,6 +1,6 @@
 """Stands in for cargo in the tests: no compiler, only sleeps and canned answers.
 
-FAKE_CONFIG (JSON) is the project's own cargo config, FAKE_BREAK_TESTS and FAKE_FAIL_BUILD name a change id whose
+FAKE_CONFIG (JSON) is the project's own cargo config, FAKE_KIND (JSON) the kind of its one target, FAKE_BREAK_TESTS and FAKE_FAIL_BUILD name a change id whose
 switch makes the tests or the build fail. A build leaves the time it stands for in the target folder, so the tests need
 not depend on how busy the machine is.
 """
@@ -21,7 +21,7 @@ def main() -> int:
     if "fetch" in words:
         return 0
     if "metadata" in words:
-        lib = {"kind": ["lib"], "src_path": str(Path.cwd() / "lib.rs")}
+        lib = {"kind": json.loads(os.environ.get("FAKE_KIND", '["lib"]')), "src_path": str(Path.cwd() / "lib.rs")}
         print(json.dumps({"packages": [{"id": "demo", "targets": [lib]}], "workspace_default_members": ["demo"]}))
         return 0
     if "config" in words:
