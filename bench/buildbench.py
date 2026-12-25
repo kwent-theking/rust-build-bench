@@ -9,6 +9,8 @@ faster, or clearly needs less memory, in one state and slows down none. At the e
 the project's tests run both ways and must give the same results. Results of an earlier run under the same name are
 set aside as *.old; with --resume, a run that was stopped goes on after the last change it decided.
 
+When a change looks faster but --runs runs do not prove it, both sides run on, up to --max-runs, and are judged once more.
+
 To save time, a change that is no faster and no lighter after three pairs of runs is not measured further in that state, and one that
 is clearly slower in a state is not tried in the others. Neither happens to the final comparison of everything kept, and
 no change is kept on fewer than --runs runs. A warm comparison starts from a build from nothing; when a side's last cold
@@ -248,8 +250,11 @@ class Bench:
                     raise BuildFailed(side, status)
             self.spent["preparing"] += time.perf_counter() - began
         rows, stopped = list(measured), False
-        for position, (block, side) in list(enumerate(ab.order(self.args.runs)))[len(rows):]:
+        for position, (block, side) in list(enumerate(ab.order(self.args.max_runs)))[len(rows):]:
             if position % 2 == 0:
+                # Looked at only once more, at the end: a look after every pair would find gains that are not there.
+                if position == 2 * self.args.runs and not unproven(rows):
+                    break
                 if early and position == 2 * EARLY_PAIRS and no_faster(rows):
                     stopped = True
                     break
@@ -288,7 +293,8 @@ class Bench:
         if not stopped and len(rows) < 2 * self.args.runs and not slower(result):
             return None
         print(f"  {state}: {result['a']:.1f} s -> {result['b']:.1f} s, {result['times']:.2f}x "
-              f"({result['low']:.2f} to {result['high']:.2f}){ram_text(result['ram'])}{', stopped early' if stopped else ''}", flush=True)
+              f"({result['low']:.2f} to {result['high']:.2f}){ram_text(result['ram'])}"
+              f"{', stopped early' if stopped else ''}{f', {len(rows) // 2} runs' if len(rows) > 2 * self.args.runs else ''}", flush=True)
         return {**result, "rows": rows, "stopped": stopped}
 
     def measure(self, name: str, title: str, change: str, states: list[str], sides: dict[str, list[Change]],
@@ -355,6 +361,13 @@ def no_faster(rows: list[dict[str, Any]]) -> bool:
     times = seconds_of(rows)
     ram = compare_ram(rows)
     return statistics.median(times["B"]) >= statistics.median(times["A"]) and not (ram and ram["times"] > 1)
+
+
+def unproven(rows: list[dict[str, Any]]) -> bool:
+    """Whether B looks faster, but its range still holds "no gain"."""
+    times = seconds_of(rows)
+    found = speedup(times["A"], times["B"])
+    return found["times"] > CLEAR_GAIN >= found["low"]
 
 
 def compare_ram(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -433,6 +446,8 @@ def main() -> int:
     parser.add_argument("--tests", default="test --locked", help="the cargo command that proves nothing broke; '' for none")
     parser.add_argument("--states", default="cold,warm")
     parser.add_argument("--runs", type=int, default=5, help="measured runs per side, at least 3")
+    parser.add_argument("--max-runs", type=int, default=0,
+                        help="go on up to this many runs when a gain is likely but not proven; 0 for three times --runs")
     parser.add_argument("--only", default="", help="try only these changes, by id, comma separated")
     parser.add_argument("--touch", type=Path, help="the source file that a warm build finds changed")
     parser.add_argument("--minutes", type=float, default=300, help="start no new pair of runs after this long")
@@ -456,6 +471,9 @@ def main() -> int:
         parser.error("minutes cannot be negative")
     if args.runs < 3:
         parser.error("--runs must be at least 3")
+    args.max_runs = args.max_runs or 3 * args.runs
+    if args.max_runs < args.runs:
+        parser.error("--max-runs must be at least --runs")
     if not re.fullmatch(r"\w[\w.-]*", args.name):
         parser.error("--name may hold only letters, digits, dots, dashes and underscores")
     states = list(dict.fromkeys(state.strip() for state in args.states.split(",")))
@@ -479,7 +497,7 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
         print(f"{bench.wrapper} is switched off here: with a compiler cache, a cold build would not compile")
     saved = args.results / f"{args.name}.verdicts.json"
     about = args.results / f"{args.name}.run.json"
-    now = {"source": source_state(bench.project), "command": args.command, "states": states, "runs": args.runs,
+    now = {"source": source_state(bench.project), "command": args.command, "states": states, "runs": args.runs, "max_runs": args.max_runs,
            "touch": str(bench.touch), "cargo": (ask(args.project, "-vV") or "").strip(), "machine": bench.machine,
            "flags": os.environ.get("RUSTFLAGS")}
     if args.resume:

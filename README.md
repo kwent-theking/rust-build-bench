@@ -23,6 +23,7 @@ Useful options:
 | `--touch path/to/lib.rs` | the file a warm build finds changed; pick one that your command really compiles |
 | `--states cold,warm` | which kinds of build to measure |
 | `--runs 5` | measured runs per side, at least 3 |
+| `--max-runs 15` | go on up to this many when a gain is likely but not proven yet; the default is three times `--runs` |
 | `--minutes 300` | start no new pair of runs after this long |
 | `--only no-incremental,mold` | try only these changes |
 | `--build-minutes 60` | end a build that takes longer, with all it started, and drop its change; without it the limit is `--minutes` |
