@@ -331,6 +331,106 @@ class Clean(Folder):
         self.assertEqual(self.left(OLD), [])
 
 
+class Sturdy(Folder):
+    def test_a_missing_cargo_is_said(self) -> None:
+        with mock.patch.dict(os.environ, {"CACHEKEEPER_CARGO": "no-such-program"}):
+            status, said = self.record()
+        self.assertEqual(status, 1)
+        self.assertTrue(said.startswith("cachekeeper: "), said)
+
+    def test_a_negative_or_senseless_number_is_refused(self) -> None:
+        self.updated()
+        before = self.files()
+        for option in ("--grace-days", "--max-gb", "--forget-days"):
+            for value in ("-1", "nan", "x"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    keeper.main(["clean", "--target-dir", str(self.target), "--apply", f"{option}={value}"])
+        self.assertEqual(self.files(), before)
+
+    def test_a_record_of_the_wrong_shape_deletes_nothing_even_without_asserts(self) -> None:
+        self.updated()
+        good, before = self.state(), self.files()
+        key = next(iter(good["records"]))
+        for part, value in (("units", {"debug": NEW}), ("units", {"debug": [1]}), ("whole", {"debug": "x"}),
+                            ("packages", []), ("time", "now")):
+            state = json.loads(json.dumps(good))
+            state["records"][key][part] = value
+            self.write(self.target / keeper.STATE, json.dumps(state))
+            done = subprocess.run([sys.executable, "-O", keeper.__file__, "clean", "--target-dir", str(self.target),
+                                   "--apply", "--grace-days", "0"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, (part, value, done.stdout))
+            self.assertIn("cannot be read", done.stderr)
+            self.assertEqual(self.files(), before)
+
+    def test_files_that_vanish_during_a_clean_do_not_stop_it(self) -> None:
+        self.updated()
+        gone = self.write(self.target / "debug" / "incremental" / "x" / "gone")
+        real = os.lstat
+
+        def lstat(path: str | Path) -> os.stat_result:
+            if os.fspath(path) == str(gone):
+                raise FileNotFoundError(path)
+            return real(path)
+
+        with mock.patch.object(os, "lstat", lstat):
+            status, said = self.clean("--apply")
+        self.assertEqual((status, self.left(OLD)), (0, []), said)
+        self.assertTrue(self.left(NEW))
+
+    def test_a_folder_that_cannot_be_read_stops_the_clean(self) -> None:
+        self.updated()
+        before, real = self.files(), os.listdir
+
+        def listdir(path: str | Path) -> list[str]:
+            if NEW in str(path):
+                raise PermissionError(path)
+            return real(path)
+
+        with mock.patch.object(os, "listdir", listdir):
+            status, said = self.clean("--apply")
+        self.assertEqual(status, 1)
+        self.assertTrue(said.startswith("cachekeeper: "), said)
+        self.assertEqual(self.files(), before)
+
+    def test_forgotten_commands_protect_nothing_any_more(self) -> None:
+        old, new = self.unit("itoa", OLD), self.unit("ryu", NEW)
+        self.record(artifact("itoa", "1.0.0", old), args=("build", "--bin", "gone"))
+        self.record(artifact("ryu", "1.0.0", new))
+        state = self.state()
+        state["units"][f"debug/{OLD}"]["used"] -= 60 * keeper.DAY
+        for one in state["records"].values():
+            if "gone" in one["command"]:
+                one["time"] -= 60 * keeper.DAY
+        self.write(self.target / keeper.STATE, json.dumps(state))
+        self.clean("--apply")
+        self.assertTrue(self.left(OLD))
+        before = self.state()
+        self.assertIn("would forget: cargo build --bin gone", self.clean("--forget-days", "30")[1])
+        self.assertEqual(self.state(), before)
+        self.assertIn("forgotten: cargo build --bin gone", self.clean("--forget-days", "30", "--apply")[1])
+        self.assertEqual((self.left(OLD), len(self.state()["records"])), ([], 1))
+        self.assertTrue(self.left(NEW))
+        self.assertEqual(self.clean("--forget-days", "0", "--grace-days", "0", "--apply")[0], 1)
+        self.assertTrue(self.left(NEW))
+
+    def test_each_folder_is_read_once_however_many_files_are_traced(self) -> None:
+        messages = []
+        for number in range(8):
+            unit = self.unit(f"crate{number}", f"{number:016x}")
+            os.link(unit, self.target / "debug" / f"libcrate{number}.rlib")
+            messages.append(artifact(f"crate{number}", "1.0.0", self.target / "debug" / f"libcrate{number}.rlib"))
+        real, reads = Path.iterdir, []
+
+        def iterdir(path: Path) -> object:
+            reads.append(path.name)
+            return real(path)
+
+        with mock.patch.object(Path, "iterdir", iterdir):
+            used = keeper.used_files(self.target, messages)
+        self.assertEqual(used["units"], {"debug": [f"{number:016x}" for number in range(8)]})
+        self.assertEqual(reads.count("deps"), 1)
+
+
 class Links(Folder):
     def link(self, link: Path, to: Path) -> None:
         if os.name == "nt":

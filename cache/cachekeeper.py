@@ -58,14 +58,28 @@ def real_folder(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and not is_link(info)
 
 
-def walk(path: str | Path) -> Iterator[tuple[str, os.stat_result]]:
-    """The path and everything below it. Links are listed, never followed. Plain texts: a Path per file costs more."""
+Seen = dict[str, tuple[os.stat_result, list[str]]]
+
+
+def walk(path: str | Path, seen: Seen | None = None) -> Iterator[tuple[str, os.stat_result]]:
+    """The path and everything below it. Links are listed, never followed. Plain texts: a Path per file costs more.
+
+    `seen` remembers every answer of the system, so that a second walk with it asks nothing. What disappears meanwhile
+    (an editor's compiler works in folders without a lock) is left out."""
     path = os.fspath(path)
-    info = os.lstat(path)
+    if seen is None or (known := seen.get(path)) is None:
+        try:
+            info = os.lstat(path)
+            names = os.listdir(path) if stat.S_ISDIR(info.st_mode) and not is_link(info) else []
+        except FileNotFoundError:
+            return
+        known = info, names
+        if seen is not None:
+            seen[path] = known
+    info, names = known
     yield path, info
-    if stat.S_ISDIR(info.st_mode) and not is_link(info):
-        for name in os.listdir(path):
-            yield from walk(os.path.join(path, name))
+    for name in names:
+        yield from walk(os.path.join(path, name), seen)
 
 
 def size_of(infos: Iterable[os.stat_result], only_freed: bool = False) -> int:
@@ -117,19 +131,26 @@ def load_state(target: Path) -> dict[str, Any]:
         return {"version": 1, "records": {}, "units": {}}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
-        assert state["version"] == 1
-        for record in state["records"].values():
-            assert all(isinstance(record[key], dict) for key in ("units", "packages", "whole"))
-        assert all(isinstance(unit["used"], (int, float)) for unit in state["units"].values())
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, AssertionError) as error:
+        # No `assert`: `python -O` leaves those out, and a misread record would have used files deleted.
+        whole = state["version"] == 1 and all(
+            isinstance(names, list) and all(isinstance(name, str) for name in names)
+            for record in state["records"].values() for key in ("units", "packages", "whole")
+            for names in record[key].values())
+        whole = whole and all(isinstance(record["time"], (int, float)) for record in state["records"].values())
+        if not whole or not all(isinstance(unit["used"], (int, float)) for unit in state["units"].values()):
+            raise ValueError("not a record of this tool")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise Refused(f"{path} cannot be read; delete it and record again") from error
     return state
 
 
 def save_state(target: Path, state: dict[str, Any]) -> None:
     temporary = target / f"{STATE}.{os.getpid()}.tmp"
-    temporary.write_text(json.dumps(state, indent=1), encoding="utf-8")
-    os.replace(temporary, target / STATE)
+    try:
+        temporary.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        os.replace(temporary, target / STATE)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def check_target(target: Path) -> None:
@@ -206,18 +227,38 @@ def unit_ids(parts: tuple[str, ...]) -> set[str]:
     return {match for part in parts for match in UNIT_HASH.findall(part)}
 
 
-def twins(uplifted: Path, package_name: str) -> list[Path]:
+class Listing:
+    """The files of some folders by suffix, each folder read once however many files are looked up in it."""
+
+    def __init__(self) -> None:
+        self.folders: dict[Path, dict[str, list[Path]]] = {}
+        self.stats: dict[tuple[Path, str], list[tuple[Path, os.stat_result]]] = {}
+
+    def files(self, folder: Path, suffix: str) -> list[tuple[Path, os.stat_result]]:
+        if folder not in self.folders:
+            found = self.folders[folder] = {}
+            for path in folder.iterdir() if real_folder(folder) else ():
+                found.setdefault(path.suffix, []).append(path)
+        if (folder, suffix) not in self.stats:
+            known = self.stats[folder, suffix] = []
+            for path in self.folders[folder].get(suffix, []):
+                with contextlib.suppress(FileNotFoundError):  # a link to nothing
+                    known.append((path, os.stat(path)))
+        return self.stats[folder, suffix]
+
+
+def twins(uplifted: Path, package_name: str, listing: Listing) -> list[Path]:
     """The files in a unit that an uplifted file (`debug/app`, no hash) is a link to or a copy of."""
     in_examples = uplifted.parent.name == "examples"
     profile = uplifted.parent.parent if in_examples else uplifted.parent
     folders = [uplifted.parent if in_examples else profile / "deps",
                *(unit / "out" for unit in unit_folders(profile, package_name) if real_folder(unit))]
-    others = [path for folder in folders if real_folder(folder) for path in folder.iterdir()
-              if path != uplifted and path.suffix == uplifted.suffix]
     wanted = os.stat(uplifted)
-    same = [path for path in others if os.path.samestat(wanted, os.stat(path))]
+    others = [(path, info) for folder in folders for path, info in listing.files(folder, uplifted.suffix)
+              if info.st_size == wanted.st_size and path != uplifted]
+    same = [path for path, info in others if os.path.samestat(wanted, info)]
     if not same and stat.S_ISREG(wanted.st_mode):
-        same = [path for path in others if path.is_file() and path.stat().st_size == wanted.st_size
+        same = [path for path, info in others if stat.S_ISREG(info.st_mode)
                 and filecmp.cmp(uplifted, path, shallow=False)]
     return same
 
@@ -228,6 +269,14 @@ def used_files(target: Path, messages: list[dict[str, Any]]) -> dict[str, Any]:
     whole: dict[str, set[str]] = {}
     packages: dict[str, set[str]] = {}
     learned: dict[str, dict[str, str]] = {}
+    listing = Listing()
+    profiles: dict[Path, bool] = {}
+
+    def known_profile(folder: Path) -> bool:
+        if folder not in profiles:
+            profiles[folder] = is_profile(folder)
+        return profiles[folder]
+
     for message in messages:
         if message["reason"] == "compiler-artifact":
             files = message["filenames"]
@@ -242,14 +291,14 @@ def used_files(target: Path, messages: list[dict[str, Any]]) -> dict[str, Any]:
                 parts = file.resolve().relative_to(target).parts
             except ValueError:
                 continue
-            depth = next((n for n in (1, 2) if n < len(parts) and is_profile(target.joinpath(*parts[:n]))), None)
+            depth = next((n for n in (1, 2) if n < len(parts) and known_profile(target.joinpath(*parts[:n]))), None)
             if depth is None:
                 continue
             profile = "/".join(parts[:depth])
             found = units.setdefault(profile, set())
             ids = unit_ids(parts[depth:])
             if not ids and file.exists():
-                same = twins(target.joinpath(*parts), name)
+                same = twins(target.joinpath(*parts), name, listing)
                 ids = {unit for path in same for unit in unit_ids(path.relative_to(target).parts[depth:])}
                 if not same:
                     kept = whole.setdefault(profile, set())
@@ -359,10 +408,10 @@ class Unit:
     folder: Path | None = None  # new layout: the unit's own folder
     infos: list[os.stat_result] = field(default_factory=list)  # of every path in it, so that its size needs no second walk
 
-    def look(self) -> None:
+    def look(self, seen: Seen) -> None:
         for paths, output in ((self.fingerprints, False), (self.files, True)):
             for top in paths:
-                for path, info in walk(top):
+                for path, info in walk(top, seen):
                     self.infos.append(info)
                     self.linked = self.linked or is_link(info)
                     self.used = max(self.used, info.st_mtime)
@@ -381,7 +430,7 @@ def profile_folders(target: Path) -> list[Path]:
     return found
 
 
-def units_in(folder: Path) -> dict[str, Unit]:
+def units_in(folder: Path, seen: Seen) -> dict[str, Unit]:
     """The units of a profile folder in either layout, by the ids `unit_ids` gives."""
     units: dict[str, Unit] = {}
     for kind in UNIT_FOLDERS:
@@ -405,7 +454,7 @@ def units_in(folder: Path) -> dict[str, Unit]:
             else:
                 unit.name = unit.name or stem.removeprefix("lib")
     for unit in units.values():
-        unit.look()
+        unit.look(seen)
     return units
 
 
@@ -424,7 +473,7 @@ def remove(path: Path) -> None:
 
 
 def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: float,
-         max_bytes: float | None) -> tuple[list[tuple[str, Unit, str]], int]:
+         max_bytes: float | None, seen: Seen) -> tuple[list[tuple[str, Unit, str]], int]:
     """The units to delete as (key, unit, reason), and the size of the folder before."""
     records = state["records"].values()
     current: dict[str, set[str]] = {}
@@ -440,7 +489,7 @@ def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: f
             continue
         used = {unit for one in records for unit in one["units"].get(profile, [])}
         whole = {name for one in records for name in one["whole"].get(profile, [])}
-        for unit_id, unit in units_in(folder).items():
+        for unit_id, unit in units_in(folder, seen).items():
             key = f"{profile}/{unit_id}"
             if known := state["units"].get(key):
                 unit.name, unit.version = known["name"], known["version"]
@@ -457,7 +506,7 @@ def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: f
             unit.size = size_of(unit.infos, only_freed=True)
             unused.append((key, unit))
 
-    total = size_of(info for _, info in walk(target))
+    total = size_of(info for _, info in walk(target, seen))
     left = total
     chosen = []
     for key, unit in sorted(unused, key=lambda item: item[1].used):
@@ -475,7 +524,7 @@ def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: f
     return chosen, total
 
 
-def clean(target: Path, apply: bool, grace_days: float, max_gb: float | None) -> int:
+def clean(target: Path, apply: bool, grace_days: float, max_gb: float | None, forget_days: float | None = None) -> int:
     target = target.resolve()
     check_target(target)
     locks: list[int] = []
@@ -493,11 +542,18 @@ def clean(target: Path, apply: bool, grace_days: float, max_gb: float | None) ->
         state = load_state(target)
         if not state["records"]:
             raise Refused("nothing is recorded, so nothing can be called unused")
-        chosen, total = plan(target, folders, state, grace_days, None if max_gb is None else max_gb * GIB)
+        if forget_days is not None:
+            oldest = time.time() - forget_days * DAY
+            for key in [key for key, one in state["records"].items() if one["time"] < oldest]:
+                print(f"{'forgotten' if apply else 'would forget'}: {state['records'].pop(key).get('command', key)}")
+            if not state["records"]:
+                raise Refused(f"every command was last recorded over {forget_days:g} days ago; nothing done")
+        seen: Seen = {}  # the locks are held, so one look at every file is enough
+        chosen, total = plan(target, folders, state, grace_days, None if max_gb is None else max_gb * GIB, seen)
         report(chosen, total, apply, max_gb)
         for folder in folders:
             if (folder / "incremental").is_dir() and real_folder(folder / "incremental"):
-                size = size_of(info for _, info in walk(folder / "incremental"))
+                size = size_of(info for _, info in walk(folder / "incremental", seen))
                 print(f"kept: {folder.relative_to(target).as_posix()}/incremental {size / 1e6:.1f} MB (not unit files)")
         if apply:
             delete(chosen, state)
@@ -547,6 +603,13 @@ def report(chosen: list[tuple[str, Unit, str]], total: int, apply: bool, max_gb:
         print(f"still over {max_gb} GB: the rest is used by recorded commands or is not a unit")
 
 
+def amount(text: str) -> float:
+    """A number that is not negative: a grace period of -7 days would delete everything unused."""
+    if not (value := float(text)) >= 0:  # "nan" is not either
+        raise argparse.ArgumentTypeError(f"{text} is not 0 or more")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -555,14 +618,15 @@ def main(argv: list[str] | None = None) -> int:
     cleaning = commands.add_parser("clean", help="delete unused units")
     cleaning.add_argument("--target-dir", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR") or "target"))
     cleaning.add_argument("--apply", action="store_true", help="delete; without it only list")
-    cleaning.add_argument("--grace-days", type=float, default=7)
-    cleaning.add_argument("--max-gb", type=float)
+    cleaning.add_argument("--grace-days", type=amount, default=7)
+    cleaning.add_argument("--max-gb", type=amount)
+    cleaning.add_argument("--forget-days", type=amount, help="commands not recorded for this long protect nothing any more")
     args = parser.parse_args(argv)
     try:
         if args.action == "record":
             return record(args.command)
-        return clean(args.target_dir, args.apply, args.grace_days, args.max_gb)
-    except Refused as error:
+        return clean(args.target_dir, args.apply, args.grace_days, args.max_gb, args.forget_days)
+    except (Refused, OSError) as error:
         print(f"cachekeeper: {error}", file=sys.stderr)
         return 1
 
