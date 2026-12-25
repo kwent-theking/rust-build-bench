@@ -22,7 +22,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -58,23 +58,23 @@ def real_folder(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and not is_link(info)
 
 
-def walk(path: Path) -> Iterator[tuple[Path, os.stat_result]]:
-    """The path and everything below it. Links are listed, never followed."""
+def walk(path: str | Path) -> Iterator[tuple[str, os.stat_result]]:
+    """The path and everything below it. Links are listed, never followed. Plain texts: a Path per file costs more."""
+    path = os.fspath(path)
     info = os.lstat(path)
     yield path, info
     if stat.S_ISDIR(info.st_mode) and not is_link(info):
         for name in os.listdir(path):
-            yield from walk(path / name)
+            yield from walk(os.path.join(path, name))
 
 
-def size_of(paths: list[Path], only_freed: bool = False) -> int:
+def size_of(infos: Iterable[os.stat_result], only_freed: bool = False) -> int:
     """Bytes of the files, hard links counted once. `only_freed` leaves out files that have a link elsewhere."""
     seen: dict[tuple[int, int], tuple[int, int, int]] = {}
-    for top in paths:
-        for _, info in walk(top):
-            if stat.S_ISREG(info.st_mode):
-                key = (info.st_dev, info.st_ino)
-                seen[key] = (info.st_size, info.st_nlink, seen.get(key, (0, 0, 0))[2] + 1)
+    for info in infos:
+        if stat.S_ISREG(info.st_mode):
+            key = (info.st_dev, info.st_ino)
+            seen[key] = (info.st_size, info.st_nlink, seen.get(key, (0, 0, 0))[2] + 1)
     return sum(size for size, links, found in seen.values() if not only_freed or found >= links)
 
 
@@ -357,14 +357,16 @@ class Unit:
     linked: bool = False
     has_files: bool = False  # something besides the fingerprint
     folder: Path | None = None  # new layout: the unit's own folder
+    infos: list[os.stat_result] = field(default_factory=list)  # of every path in it, so that its size needs no second walk
 
     def look(self) -> None:
         for paths, output in ((self.fingerprints, False), (self.files, True)):
             for top in paths:
                 for path, info in walk(top):
+                    self.infos.append(info)
                     self.linked = self.linked or is_link(info)
                     self.used = max(self.used, info.st_mtime)
-                    if output and (is_link(info) or not stat.S_ISDIR(info.st_mode)) and path.name != ".lock":
+                    if output and (is_link(info) or not stat.S_ISDIR(info.st_mode)) and os.path.basename(path) != ".lock":
                         self.has_files = True
 
 
@@ -452,10 +454,10 @@ def plan(target: Path, folders: list[Path], state: dict[str, Any], grace_days: f
             if unit.linked:
                 print(f"kept: {profile}/{unit.name} {unit_id[-16:]} (contains a link)")
                 continue
-            unit.size = size_of([*unit.fingerprints, *unit.files], only_freed=True)
+            unit.size = size_of(unit.infos, only_freed=True)
             unused.append((key, unit))
 
-    total = size_of([target])
+    total = size_of(info for _, info in walk(target))
     left = total
     chosen = []
     for key, unit in sorted(unused, key=lambda item: item[1].used):
@@ -495,7 +497,7 @@ def clean(target: Path, apply: bool, grace_days: float, max_gb: float | None) ->
         report(chosen, total, apply, max_gb)
         for folder in folders:
             if (folder / "incremental").is_dir() and real_folder(folder / "incremental"):
-                size = size_of([folder / "incremental"])
+                size = size_of(info for _, info in walk(folder / "incremental"))
                 print(f"kept: {folder.relative_to(target).as_posix()}/incremental {size / 1e6:.1f} MB (not unit files)")
         if apply:
             delete(chosen, state)
