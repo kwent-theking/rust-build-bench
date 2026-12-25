@@ -398,7 +398,13 @@ def main() -> int:
             same, said = bench.check_tests(kept)
             broken, why = not same, f"{why} {said}"
         verdicts["everything"] = {"kept": False if broken else keep, "why": why}
-        print(f"  {why}\n\nWhat helped, as cargo settings:")
+        if broken:
+            heading = "Do NOT use these together, the final check failed. Each helped when it was added"
+        elif keep:
+            heading = "What helped"
+        else:
+            heading = "Not confirmed by the final comparison. Each helped when it was added"
+        print(f"  {why}\n\n{heading}, as cargo settings:")
         config, env = settings(kept, bench.place)
         print("\n".join([*(f"  {line}" for line in config[1::2]), *(f"  {name}={value} (environment)" for name, value in env.items())]))
     else:

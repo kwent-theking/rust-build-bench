@@ -171,11 +171,26 @@ class Runs(Folder):
             (self.results / "demo.log").unlink()
 
     def test_different_test_results(self) -> None:
-        status, _ = self.bench("--only", "parallel-front-end", "--states", "cold",
-                               env={"FAKE_BREAK_TESTS": "parallel-front-end"})
+        status, said = self.bench("--only", "parallel-front-end", "--states", "cold",
+                                  env={"FAKE_BREAK_TESTS": "parallel-front-end"})
         self.assertEqual(status, 1)
         self.assertIs(self.verdicts()["everything"]["kept"], False)
         self.assertIn("DIFFERENT", self.verdicts()["everything"]["why"])
+        self.assertIn("Do NOT use these together", said)
+        self.assertNotIn("What helped", said)
+
+    def test_settings_are_recommended_only_when_the_final_comparison_confirms_them(self) -> None:
+        real = buildbench.Bench.measure
+        for keep in (True, False, None):
+            def measure(bench: Any, name: str, *args: Any, **options: Any) -> tuple[bool | None, str]:
+                return (keep, "Said.") if name == "everything" else real(bench, name, *args, **options)
+
+            with mock.patch.object(buildbench.Bench, "measure", measure):
+                status, said = self.bench("--only", "parallel-front-end", "--states", "cold", "--tests", "")
+            self.assertEqual(status, 0)
+            self.assertEqual("What helped, as" in said, keep is True)
+            self.assertEqual("Not confirmed by the final comparison" in said, keep is not True)
+            self.assertIn("-Zthreads=8", said)
 
     def test_failing_build_is_said(self) -> None:
         for state in buildbench.STATES:
