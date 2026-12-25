@@ -68,4 +68,30 @@ tests run both ways and must give the same results.
 - Free runners are not the same machines as paid or self-hosted ones. A result may not carry over.
 - Only the listed commands are measured, not a whole CI pipeline.
 - A 5x speed-up is a goal for Horizon, not a promise. Nothing here claims any result.
-- Planned next: [a cache manager](docs/cache-manager.md) that deletes files the current `Cargo.lock` no longer needs.
+
+## Cache manager
+
+`cache/cachekeeper.py` deletes from a `target/` folder what none of your recorded builds uses any more, such as the old
+version of an updated library. It lists by default and deletes only with `--apply`. How to use it, how it decides and
+what it does not cover: [docs/cache-manager.md](docs/cache-manager.md).
+
+## What is where
+
+| Folder | What it holds |
+|--------|---------------|
+| `bench/` | `buildbench.py` tries the known speed-ups on a project; `ab.py` runs one A/B experiment from a JSON file |
+| `cache/` | the cache manager, and `prove.py`, its proof with the real Cargo |
+| `report/` | turns results into one HTML page |
+| `data/` | reads saved CI runs for the report; the raw files are not in the repository |
+| `horizon/` | experiments and patches for [Horizon](https://github.com/horizon-rust/horizon), used by the `horizon*` workflows |
+| `tools/` | the workflow check and helpers for profiling |
+| `tests/` | tests with a fake cargo; no compiler runs |
+
+## Working on this repository
+
+```
+python -m unittest discover -s tests
+python tools/check_workflows.py        # needs PyYAML
+```
+
+Run the second one after changing a workflow or `projects.json`. The test of the page's scripts is skipped without Node.
