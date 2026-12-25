@@ -200,9 +200,15 @@ def main() -> int:
             file.write(json.dumps(row) + "\n")
         print(f"{position + 1}/{2 * args.runs} {side} {row['seconds']:8.2f} s  status {row['status']}"
               f"  peak RAM {row['ram_mb']} MB  {row.get('output', '')[:12]}", flush=True)
-    outputs = {row.get("output") for row in rows}
+    outputs = {row["output"] for row in rows if "output" in row}
     failed = [row for row in rows if row["status"]]
-    print(f"{len(failed)} failed; outputs {'identical on every run' if len(outputs) == 1 else f'{len(outputs)} different'}")
+    if not outputs:
+        compared = "outputs not compared"
+    elif len(outputs) == 1:
+        compared = "outputs identical on every run" if not failed else "outputs identical on every run that worked"
+    else:
+        compared = f"{len(outputs)} different outputs"
+    print(f"{len(failed)} failed; {compared}")
     return 1 if failed or (plan.get("same") and len(outputs) != 1) else 0
 
 
