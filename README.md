@@ -1,10 +1,28 @@
 # rust-build-bench
 
+[![tests](https://github.com/kwent-theking/rust-build-bench/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/kwent-theking/rust-build-bench/actions/workflows/tests.yml)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+
 Finds out what makes a Rust project build faster, by measuring it.
 
 It tries known speed-ups one at a time, simple ones first: incremental compilation off, optimised procedural macros,
 the parallel compiler front end, another linker (mold on Linux, rust-lld on Windows). Options that change what is
 built (less debug information) are tried only with `--allow-output-changes`. No file of your project is edited.
+
+At the end it prints the cargo settings that helped, with the measured gain and its range. Two results from one
+Windows 11 PC, 5 runs per side, everything kept against the untouched project
+([#16](https://github.com/kwent-theking/rust-build-bench/pull/16)):
+
+| Project | Cold build | Warm build |
+|---------|------------|------------|
+| hyperfine | 18.9 s to 14.2 s, 1.32x (1.08 to 1.54) | 2.5 s to 1.8 s, 1.38x (1.19 to 1.82) |
+| ripgrep | 17.3 s to 11.9 s, 1.45x (1.23 to 1.97) | 2.7 s to 1.8 s, 1.44x (1.39 to 1.49) |
+
+Your project and machine will give other numbers; that is why the tool measures.
+
+Contents: [run it locally](#quick-start-locally) · [run it in GitHub Actions](#quick-start-in-github-actions) ·
+[cold, warm, A and B](#cold-warm-a-and-b) · [how a change is judged](#how-a-change-is-judged) · [limits](#limits) ·
+[cache manager](#cache-manager) · [what is where](#what-is-where) · [contributing](#contributing) · [licence](#licence)
 
 ## Quick start, locally
 
@@ -52,8 +70,9 @@ A run can take hours of runner time. Different projects can run at once; for one
 can wait.
 
 A large project may not finish every change within its `minutes`; such a change is reported as not measured. Time for the
-final comparison is kept free, and extra runs are made only while there is time for the changes still to come. In the
-test result, check the passed count and exit code: tests that fail the same way both times also count as "the same".
+final comparison is kept free, up to half of `minutes`. It is estimated from the builds timed so far, so with very few
+`minutes` it can still be cut short. Extra runs are made only while there is time for the states and changes still to
+come. In the test result, check the passed count and exit code: tests that fail the same way both times also count as "the same".
 
 ## Cold, warm, A and B
 
@@ -99,7 +118,9 @@ what it does not cover: [docs/cache-manager.md](docs/cache-manager.md).
 | `tools/` | the workflow check and helpers for profiling |
 | `tests/` | tests with a fake cargo; no compiler runs |
 
-## Working on this repository
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. If an AI agent helped, leave a note: `Agent: Made via [model] [what it did]`.
 
 ```
 python -m unittest discover -s tests
@@ -107,3 +128,10 @@ python tools/check_workflows.py        # needs PyYAML
 ```
 
 Run the second one after changing a workflow or `projects.json`. The test of the page's scripts is skipped without Node.
+
+## Licence
+
+[MIT](LICENSE), except `horizon/generator.diff` and `horizon/python-tests.diff`. Those are patches of
+[Horizon](https://github.com/horizon-rust/horizon)'s code and stay under Horizon's licence, the
+[GNU LGPL, version 3 or later](https://github.com/horizon-rust/horizon/blob/main/LICENSE). The projects that the tool
+downloads and measures keep their own licences.
