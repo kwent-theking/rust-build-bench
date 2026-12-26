@@ -10,7 +10,7 @@ the project's tests run both ways and must give the same results. Results of an 
 set aside as *.old; with --resume, a run that was stopped goes on after the last change it decided.
 
 When a change looks faster but --runs runs do not prove it, both sides run on, up to --max-runs, and are judged once more.
-That happens only while enough of --minutes is left for the changes still to come. Time for the final comparison is always kept.
+That happens only while enough of --minutes is left for the changes still to come. Time for the final comparison is kept free, up to half of --minutes.
 
 To save time, a change that is no faster and no lighter after three pairs of runs is not measured further in that state, and one that
 is clearly slower in a state is not tried in the others. Neither happens to the final comparison of everything kept, and
@@ -206,7 +206,11 @@ class Bench:
         self.spent: collections.Counter[str] = collections.Counter()
         # The sides whose build folder holds one build from nothing and no more, with the changes it was built with.
         self.fresh: dict[str, tuple[Change, ...]] = {}
-        self.typical: dict[str, float] = {}  # seconds of one build in each state, as last measured
+        # Seconds of one build in each state, and under "preparing" of the build from nothing that comes before warm runs:
+        self.typical: dict[str, float] = {}  # as last measured, with the changes kept by then
+        self.untouched: dict[str, float] = {}  # without any change, as the final comparison needs it
+        self.states: list[str] = []  # all states that a change is measured in
+        self.states_left: list[str] = []  # those the current comparison still has to measure after this one
         self.to_come = 0  # changes still to be tried after this one
         self.final = False
         self.batch = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -235,34 +239,52 @@ class Bench:
             raise SystemExit(f"the warm build compiled nothing after {self.touch} was touched, so it measures nothing: "
                              "pass --touch with a file that the command compiles")
 
-    def comparison_seconds(self) -> float:
-        """About how long one comparison in every state takes, as far as it is known yet."""
-        return 2 * self.args.runs * sum(self.typical.values())
+    def seconds_for(self, states: list[str], final: bool = False, unknown: float = 0) -> float:
+        """About how long one comparison in these states takes; `unknown` stands for a build not timed yet."""
+        total = 0.0
+        for state in states:
+            for known in (self.typical, self.untouched if final else self.typical):
+                total += self.args.runs * known.get(state, self.typical.get(state, unknown))
+                if state == "warm":
+                    total += known.get("preparing", self.typical.get("preparing", 0))
+        return total
 
     def deadline(self, extra: bool = False) -> float:
-        """When to start no more runs; `extra` ones also leave the changes to come their time."""
-        if self.final:
-            return self.ends
-        kept_free = min(self.comparison_seconds(), self.args.minutes * 60 / 2)
-        return self.ends - kept_free - (self.to_come * self.comparison_seconds() if extra else 0)
+        """When to start no more runs; `extra` ones also leave the other states and the changes to come their time."""
+        ends = self.ends
+        if not self.final:
+            ends -= min(self.seconds_for(self.states, final=True), self.args.minutes * 60 / 2)
+        if extra:
+            # A warm build is not timed yet during the first cold runs. It takes no longer than a cold one.
+            ends -= self.seconds_for(self.states_left, self.final, max(self.typical.values(), default=0))
+            ends -= self.to_come * self.seconds_for(self.states)
+        return ends
+
+    def remember(self, state: str, changes: list[Change], seconds: float) -> None:
+        self.typical[state] = seconds
+        if not changes:
+            self.untouched[state] = seconds
 
     def compare(self, name: str, title: str, change: str, state: str, sides: dict[str, list[Change]], early: bool,
                 measured: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Measure both sides in turn, going on from the runs already `measured`.
 
         With `early`, stop when B is no faster and needs no less memory. None when the time is up before the runs that a verdict needs."""
-        if time.monotonic() >= self.deadline():
+        unprepared = [side for side in sides if state == "warm" and self.fresh.get(side) != tuple(sides[side])]
+        # Preparing for longer than there is time would only take that time from the final comparison.
+        if time.monotonic() + len(unprepared) * self.typical.get("preparing", 0) >= self.deadline():
             print(f"  {state}: out of time", flush=True)
             return None
-        if state == "warm":
+        if unprepared:
             began = time.perf_counter()
-            for side, changes in sides.items():
-                if self.fresh.get(side) == tuple(changes):
-                    continue
+            for side in unprepared:
                 self.fresh.pop(side, None)
                 ab.empty(self.args.work / side)
-                if status := self.build(side, changes, self.args.command)[1]:
+                taken, status = self.build(side, sides[side], self.args.command)
+                if status:
                     raise BuildFailed(side, status)
+                if side == "A":
+                    self.remember("preparing", sides[side], taken)
             self.spent["preparing"] += time.perf_counter() - began
         rows, stopped, unsure = list(measured), False, False
         for position, (block, side) in list(enumerate(ab.order(self.args.max_runs)))[len(rows):]:
@@ -305,7 +327,7 @@ class Bench:
                 self.fresh[side] = tuple(sides[side])  # a copy: the list of kept changes grows later
             rows.append(row)
             if side == "A":
-                self.typical[state] = statistics.median(seconds_of(rows)["A"])
+                self.remember(state, sides[side], statistics.median(seconds_of(rows)["A"]))
         times = seconds_of(rows)
         if len(times["A"]) < 3:
             return None
@@ -323,14 +345,17 @@ class Bench:
         results: dict[str, dict[str, Any] | None] = {}
         self.final = final
         try:
-            for state in states:
+            for position, state in enumerate(states):
+                # A state that stopped early is measured in full when another one shows a gain.
+                self.states_left = states[position + 1:] + [done for done, result in results.items() if result and result["stopped"]]
                 results[state] = self.compare(name, title, change, state, sides, not final, [])
                 if not final and slower(results[state]):
                     break
             keep, why = judge([results.get(state) for state in states])
             unfinished = [state for state, result in results.items() if result and result["stopped"]]
             if keep and unfinished:  # nothing is kept on the early runs alone
-                for state in unfinished:
+                for position, state in enumerate(unfinished):
+                    self.states_left = unfinished[position + 1:]
                     results[state] = self.compare(name, title, change, state, sides, False, results[state]["rows"])
                 keep, why = judge([results.get(state) for state in states])
         except BuildFailed as failed:
@@ -464,6 +489,10 @@ def go_on(bench: Bench, saved: Path, about: Path, now: dict[str, Any]) -> dict[s
         if len(decided) < len(rows):
             shutil.copyfile(bench.file, bench.file.with_name(f"{bench.file.name}.{bench.batch}.old"))
             ab.write_whole(bench.file, "".join(json.dumps(row) + "\n" for row in decided))
+        # Nothing was kept yet when the first change was measured, so its A is the untouched project.
+        first = [row for row in decided if row["experiment"] == decided[0]["experiment"] and not row["status"]]
+        for state in {row["state"] for row in first if row["side"] == "A"}:
+            bench.remember(state, [], statistics.median(seconds_of([row for row in first if row["state"] == state])["A"]))
     return verdicts
 
 
@@ -522,6 +551,7 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
     began = time.perf_counter()
     ask(args.project, "fetch", "--locked", needed="cargo fetch --locked failed: the project needs a current Cargo.lock")
     bench = Bench(args)
+    bench.states = states
     if bench.wrapper:
         print(f"{bench.wrapper} is switched off here: with a compiler cache, a cold build would not compile")
     saved = args.results / f"{args.name}.verdicts.json"
