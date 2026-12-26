@@ -51,7 +51,8 @@ stored git credentials; only the separate job that publishes the page may write 
 A run can take hours of runner time. Different projects can run at once; for one project, one run executes and one more
 can wait.
 
-A large project may not finish every change within its `minutes`; such a change is reported as not measured. In the
+A large project may not finish every change within its `minutes`; such a change is reported as not measured. Time for the
+final comparison is kept free, and extra runs are made only while there is time for the changes still to come. In the
 test result, check the passed count and exit code: tests that fail the same way both times also count as "the same".
 
 ## Cold, warm, A and B

@@ -228,6 +228,28 @@ class Runs(Folder):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.bench("--max-runs", "2")
 
+    def test_the_time_is_shared_and_the_final_comparison_gets_its_part(self) -> None:
+        for minutes, extra, unsure in ((17, 0, True), (60, 6, False)):
+            clock, quick = [0.0], [48, 48, 72, *[48] * 6]
+
+            def build(command: list[str], env: dict[str, str], *_: Any) -> tuple[float, int]:
+                quicker = "-Zthreads=8" in " ".join(command)
+                likely = env.get("CARGO_INCREMENTAL") == "0"
+                taken = (quick.pop(0) if likely and not quicker and quick else 48.0 if likely else 60.0) * (.5 if quicker else 1)
+                clock[0] += taken
+                return taken, 0
+
+            with mock.patch(__name__ + ".declared_time", build), mock.patch.object(ab, "free_ram_mb", lambda: None), \
+                    mock.patch.object(time, "monotonic", lambda: clock[0]):
+                self.bench("--only", "no-incremental,parallel-front-end", "--states", "cold", "--tests", "",
+                           "--minutes", str(minutes))
+            found = self.verdicts()
+            self.assertIs(found["parallel-front-end"]["kept"], True)
+            self.assertIs(found["everything"]["kept"], True, "the final comparison was not made")
+            count = sum(row["experiment"] == "no-incremental" and row["side"] == "B" for row in self.rows())
+            self.assertEqual(count, 3 + extra)
+            self.assertEqual("no time for more runs" in found["no-incremental"]["why"], unsure)
+
     def test_a_cold_build_prepares_the_warm_runs(self) -> None:
         for states, extra in (("cold,warm", 0), ("warm", 4)):  # two sides, for the change and for everything
             self.bench("--only", "parallel-front-end", "--states", states, "--tests", "")
