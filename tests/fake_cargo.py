@@ -1,5 +1,6 @@
 """Stands in for cargo in the tests: no compiler, only canned answers.
 
+FAKE_PROFILE (JSON) is the profile that the one compiler call of the project is planned with; without it there is no plan.
 FAKE_CONFIG (JSON) is the project's own cargo config, FAKE_KIND (JSON) the kind of its one target, FAKE_BREAK_TESTS and FAKE_FAIL_BUILD name a change id whose
 switch makes the tests or the build fail. A build leaves the time it stands for in the target folder, so the tests need
 not depend on how busy the machine is.
@@ -33,6 +34,17 @@ def main() -> int:
         if found is None:
             return 101
         print(json.dumps(found))
+        return 0
+    if "--unit-graph" in words:
+        if "FAKE_PROFILE" not in os.environ:
+            return 101
+        profile = {"incremental": True, **json.loads(os.environ["FAKE_PROFILE"])}
+        if os.environ.get("CARGO_INCREMENTAL") == "0":
+            profile["incremental"] = False
+        for name, _, value in (word.partition("=") for word in words if word.startswith(f"profile.{profile['name']}.")):
+            profile[name.split(".", 2)[2]] = value
+        unit = {"pkg_id": "demo", "target": {}, "mode": "build", "platform": None, "features": [], "profile": profile}
+        print(json.dumps({"units": [unit], "roots": [0]}))
         return 0
     fail_once = Path(os.environ.get("FAKE_FAIL_ONCE", "no-such-file"))  # exists: fail this build and delete it
     if fail_once.exists():

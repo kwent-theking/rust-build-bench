@@ -139,6 +139,12 @@ class Parts(Folder):
         self.bench("--only", "no-incremental, parallel-front-end", "--minutes", "0")
         self.assertEqual(set(self.verdicts()), {"no-incremental", "parallel-front-end"})
 
+    def test_the_profile_of_the_command(self) -> None:
+        for command, profile in (("build --locked", "dev"), ("test --no-run", "test"), ("build -r", "release"),
+                                 ("test --release", "release"), ("build --profile ci -p x", "ci"),
+                                 ("build --profile=ci", "ci"), ("clippy -- --release", "dev")):
+            self.assertEqual(buildbench.named_profile(command), profile, command)
+
     def test_flags_in_both_config_places_stop(self) -> None:
         config = {"target": {"x": {"rustflags": ["-g"]}}, "build.rustflags": ["-Dwarnings"]}
         with mock.patch.dict(os.environ, {"FAKE_CONFIG": json.dumps(config)}), self.assertRaises(SystemExit):
@@ -315,6 +321,23 @@ class Runs(Folder):
             self.assertEqual("What helped, as" in said, keep is True)
             self.assertEqual("Not confirmed by the final comparison" in said, keep is not True)
             self.assertIn("-Zthreads=8", said)
+
+    def test_what_cannot_change_the_build_is_not_measured(self) -> None:
+        args = ["--only", "no-incremental,unpacked-debug-info,line-tables,no-lto,parallel-front-end", "--allow-output-changes", "--states", "cold"]
+        env = {"FAKE_PROFILE": json.dumps({"name": "release", "incremental": False, "debuginfo": 0, "lto": "false"})}
+        _, said = self.bench(*args, "--command", "build --release", env=env)
+        # A compiler flag is not in cargo's plan, so nothing says that it does nothing.
+        self.assertEqual(set(self.verdicts()), {"parallel-front-end", "everything"})
+        self.assertEqual(said.count("built the same with it"), 3 if sys.platform == "win32" else 4)
+
+    def test_settings_go_to_the_profile_that_is_built(self) -> None:
+        env = {"FAKE_PROFILE": json.dumps({"name": "ci", "debuginfo": 2, "lto": "thin"})}
+        self.bench("--only", "line-tables,no-lto", "--allow-output-changes", "--states", "cold",
+                   "--command", "build --profile ci", env=env)
+        self.assertEqual(set(self.verdicts()), {"line-tables", "no-lto"})
+        log = (self.results / "demo.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('profile.ci.debug="line-tables-only"', log)
+        self.assertNotIn("profile.dev", log)
 
     def test_failing_build_is_said(self) -> None:
         for state in buildbench.STATES:
