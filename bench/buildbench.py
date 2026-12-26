@@ -10,6 +10,7 @@ the project's tests run both ways and must give the same results. Results of an 
 set aside as *.old; with --resume, a run that was stopped goes on after the last change it decided.
 
 When a change looks faster but --runs runs do not prove it, both sides run on, up to --max-runs, and are judged once more.
+That happens only while enough of --minutes is left for the changes still to come. Time for the final comparison is always kept.
 
 To save time, a change that is no faster and no lighter after three pairs of runs is not measured further in that state, and one that
 is clearly slower in a state is not tried in the others. Neither happens to the final comparison of everything kept, and
@@ -205,6 +206,9 @@ class Bench:
         self.spent: collections.Counter[str] = collections.Counter()
         # The sides whose build folder holds one build from nothing and no more, with the changes it was built with.
         self.fresh: dict[str, tuple[Change, ...]] = {}
+        self.typical: dict[str, float] = {}  # seconds of one build in each state, as last measured
+        self.to_come = 0  # changes still to be tried after this one
+        self.final = False
         self.batch = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     def build(self, side: str, changes: list[Change], command: str) -> tuple[float, int]:
@@ -231,12 +235,23 @@ class Bench:
             raise SystemExit(f"the warm build compiled nothing after {self.touch} was touched, so it measures nothing: "
                              "pass --touch with a file that the command compiles")
 
+    def comparison_seconds(self) -> float:
+        """About how long one comparison in every state takes, as far as it is known yet."""
+        return 2 * self.args.runs * sum(self.typical.values())
+
+    def deadline(self, extra: bool = False) -> float:
+        """When to start no more runs; `extra` ones also leave the changes to come their time."""
+        if self.final:
+            return self.ends
+        kept_free = min(self.comparison_seconds(), self.args.minutes * 60 / 2)
+        return self.ends - kept_free - (self.to_come * self.comparison_seconds() if extra else 0)
+
     def compare(self, name: str, title: str, change: str, state: str, sides: dict[str, list[Change]], early: bool,
                 measured: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Measure both sides in turn, going on from the runs already `measured`.
 
         With `early`, stop when B is no faster and needs no less memory. None when the time is up before the runs that a verdict needs."""
-        if time.monotonic() >= self.ends:
+        if time.monotonic() >= self.deadline():
             print(f"  {state}: out of time", flush=True)
             return None
         if state == "warm":
@@ -249,7 +264,7 @@ class Bench:
                 if status := self.build(side, changes, self.args.command)[1]:
                     raise BuildFailed(side, status)
             self.spent["preparing"] += time.perf_counter() - began
-        rows, stopped = list(measured), False
+        rows, stopped, unsure = list(measured), False, False
         for position, (block, side) in list(enumerate(ab.order(self.args.max_runs)))[len(rows):]:
             if position % 2 == 0:
                 # Looked at only once more, at the end: a look after every pair would find gains that are not there.
@@ -258,8 +273,11 @@ class Bench:
                 if early and position == 2 * EARLY_PAIRS and no_faster(rows):
                     stopped = True
                     break
-                if time.monotonic() >= self.ends:
-                    print("  out of time", flush=True)
+                extra = position >= 2 * self.args.runs
+                if time.monotonic() >= self.deadline(extra):
+                    unsure = extra
+                    if not extra:
+                        print("  out of time", flush=True)
                     break
             began = time.perf_counter()
             self.fresh.pop(side, None)
@@ -286,6 +304,8 @@ class Bench:
             if state == "cold":
                 self.fresh[side] = tuple(sides[side])  # a copy: the list of kept changes grows later
             rows.append(row)
+            if side == "A":
+                self.typical[state] = statistics.median(seconds_of(rows)["A"])
         times = seconds_of(rows)
         if len(times["A"]) < 3:
             return None
@@ -295,12 +315,13 @@ class Bench:
         print(f"  {state}: {result['a']:.1f} s -> {result['b']:.1f} s, {result['times']:.2f}x "
               f"({result['low']:.2f} to {result['high']:.2f}){ram_text(result['ram'])}"
               f"{', stopped early' if stopped else ''}{f', {len(rows) // 2} runs' if len(rows) > 2 * self.args.runs else ''}", flush=True)
-        return {**result, "rows": rows, "stopped": stopped}
+        return {**result, "rows": rows, "stopped": stopped, "unsure": unsure and unproven(rows)}
 
     def measure(self, name: str, title: str, change: str, states: list[str], sides: dict[str, list[Change]],
                 final: bool = False) -> tuple[bool | None, str]:
         """The verdict on B against A over every state; `final` measures everything in full."""
         results: dict[str, dict[str, Any] | None] = {}
+        self.final = final
         try:
             for state in states:
                 results[state] = self.compare(name, title, change, state, sides, not final, [])
@@ -326,6 +347,8 @@ class Bench:
         stopped = [state for state, result in results.items() if result and result["stopped"]]
         if keep is False and stopped:
             why += f" Stopped after {EARLY_PAIRS} pairs: no gain ({', '.join(stopped)})."
+        if unsure := [state for state, result in results.items() if result and result["unsure"]]:
+            why += f" A gain is likely but not proven, and there was no time for more runs: {', '.join(unsure)}."
         if skipped := [state for state in states if state not in results]:
             why += f" Not measured after that: {', '.join(skipped)}."
         return keep, why
@@ -408,6 +431,12 @@ def judge(results: list[dict[str, Any] | None]) -> tuple[bool | None, str]:
     if len(found["No proven gain"]) == len(measured):
         return False, "No clear gain."
     return True, " ".join(f"{word}: {', '.join(states)}." for word, states in found.items() if states)
+
+
+def can_try(change: Change, args: argparse.Namespace, only: set[str]) -> bool:
+    return ((not only or change.id in only) and sys.platform in change.systems
+            and (args.allow_output_changes or not change.alters_output)
+            and (not change.needs or bool(shutil.which(change.needs))))
 
 
 def no_effect(change: Change, kept: list[Change]) -> bool:
@@ -517,9 +546,8 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
     known = {change.id: change for change in CHANGES}
     kept = [known[name] for name, verdict in verdicts.items() if verdict["kept"]]
     tried: set[tuple[Any, ...]] = set()
-    for change in CHANGES:
-        if change.id in verdicts:
-            continue
+    candidates = [change for change in CHANGES if change.id not in verdicts]
+    for change in candidates:
         if (only and change.id not in only) or sys.platform not in change.systems:
             continue
         if (change.alters_output and not args.allow_output_changes) or (change.needs and not shutil.which(change.needs)):
@@ -529,6 +557,7 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
             print(f"{change.title}: not tried (the same as what was measured or is set already)")
             continue
         tried.add(change[4:7])
+        bench.to_come = sum(1 for later in candidates[candidates.index(change) + 1:] if can_try(later, args, only))
         print(change.title, flush=True)
         keep, why = bench.measure(change.id, change.title, change.why, states, {"A": kept, "B": [*kept, change]})
         verdicts[change.id] = {"kept": keep, "why": why}
