@@ -15,6 +15,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.99.1
   CARGO_TERM_COLOR: never
+  # As Horizon's own test job: the daily tests are left out of the build.
+  HORIZON_SKIP_DAILY_TESTS: "1"
   # With four crates at once the 16 GB machine was shut down in the middle of the first build (run 50976805657).
   CARGO_BUILD_JOBS: "2"
 
@@ -33,7 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: horizon-rust/horizon
-          ref: bdd50bd92f72930894cb415ffd5a81c58a33e478
+          ref: 784b2fc12ccb5c76bea3d87ba87a30d9243cfa4e
           path: project
           persist-credentials: false
       - name: Install what the build needs

@@ -1,5 +1,5 @@
-# Horizon's mod API check on a pull request. A: main's build folder holds hook_snapshot and wire_layouts, as today.
-# B: horizon-stage too. Measured: the pull request's `cargo build -p horizon-stage`. Nothing is sent to Horizon.
+# Horizon's mod API check on a pull request. A: main's build folder holds hook_snapshot and wire_layouts, as Horizon had it
+# until 2026-12-26 (its c86c3118). B: horizon-stage too, as Horizon has it since. Measured: the pull request's `cargo build -p horizon-stage`. Nothing is sent to Horizon.
 # Main's folder is built `behind` commits before the measured one: main merges about 4 commits an hour.
 name: horizon-stage
 on:

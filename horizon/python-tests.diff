@@ -1,16 +1,12 @@
 diff --git a/crates/horizon-game-discovery/src/main.rs b/crates/horizon-game-discovery/src/main.rs
-index 9b7d7e15..e062239c 100644
+index 7b2911f8..d86a040a 100644
 --- a/crates/horizon-game-discovery/src/main.rs
 +++ b/crates/horizon-game-discovery/src/main.rs
-@@ -1,10 +1,12 @@
- //! Source-only test identities for CI. Input: PACKAGE<TAB>TARGET<TAB>crate-root<TAB>manifest-directory.
+@@ -2,8 +2,10 @@
  //! Output: JSONL records with package, target, path, line, name, ignored and reason.
  use std::{
--    collections::BTreeMap,
--    fs,
+     collections::BTreeMap,
 -    io::{self, BufRead},
-+    cell::RefCell,
-+    collections::{BTreeMap, HashMap},
 +    fmt::Write as _,
 +    io::{self, Read, Write as _},
      path::{Path, PathBuf},
@@ -18,105 +14,7 @@ index 9b7d7e15..e062239c 100644
  };
  use syn::{Attribute, Expr, Item, Lit, Meta, parse::Parser};
  
-@@ -21,14 +23,13 @@ fn literal(attribute: &Attribute) -> Option<String> {
-     Some(value.value())
- }
- 
--fn parse(
-+fn expand(
-     root: &Path,
-     manifest: &Path,
-     exports: Option<&BTreeMap<String, String>>,
-     path: &Path,
--    source: &str,
-+    mut parsed: syn::File,
- ) -> Result<syn::File, String> {
--    let mut parsed = syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
-     parsed.items = expand_items(root, manifest, exports, path, parsed.items)?;
-     Ok(parsed)
- }
-@@ -145,24 +146,29 @@ fn manifest_include(
-     Ok(Some(path))
- }
- 
--fn emit(
--    package: &str,
--    target: &str,
--    root: &Path,
--    file: &Path,
--    module: &str,
--    items: &[Item],
--) -> Result<(), String> {
-+/// A test function as its own file declares it.
-+struct Test {
-+    /// Its path within the file's module.
-+    name: String,
-+    line: usize,
-+    ignored: bool,
-+    reason: Option<String>,
-+}
-+
-+/// The test functions among `items`, in order, with `module` as the path of the inline module they are in.
-+fn tests(file: &Path, module: &str, items: &[Item], found: &mut Vec<Test>) -> Result<(), String> {
-+    let name = |ident: &syn::Ident| {
-+        if module.is_empty() {
-+            ident.to_string()
-+        } else {
-+            format!("{module}::{ident}")
-+        }
-+    };
-     for item in items {
-         match item {
-             Item::Mod(child) => {
-                 if let Some((_, items)) = &child.content {
--                    let name = if module.is_empty() {
--                        child.ident.to_string()
--                    } else {
--                        format!("{module}::{}", child.ident)
--                    };
--                    emit(package, target, root, file, &name, items)?;
-+                    tests(file, &name(&child.ident), items, found)?;
-                 }
-             }
-             Item::Fn(function)
-@@ -171,11 +177,7 @@ fn emit(
-                     .iter()
-                     .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test")) =>
-             {
--                let name = if module.is_empty() {
--                    function.sig.ident.to_string()
--                } else {
--                    format!("{module}::{}", function.sig.ident)
--                };
-+                let name = name(&function.sig.ident);
-                 let attribute = function.attrs.iter().find(|a| a.path().is_ident("ignore"));
-                 let reason = match attribute {
-                     None => None,
-@@ -184,17 +186,12 @@ fn emit(
-                         format!("{}: {name}: ignore reason must be a string", file.display())
-                     })?),
-                 };
--                let relative = file
--                    .strip_prefix(root)
--                    .map_err(|e| format!("{}: {e}", file.display()))?;
--                println!(
--                    "{}",
--                    serde_json::json!({
--                        "package": package, "target": target, "path": relative,
--                        "line": function.sig.fn_token.span.start().line, "name": name,
--                        "ignored": attribute.is_some(), "reason": reason,
--                    })
--                );
-+                found.push(Test {
-+                    name,
-+                    line: function.sig.fn_token.span.start().line,
-+                    ignored: attribute.is_some(),
-+                    reason,
-+                });
-             }
-             _ => {}
-         }
-@@ -202,6 +199,118 @@ fn emit(
+@@ -189,6 +191,119 @@ fn collect_tests(
      Ok(())
  }
  
@@ -136,8 +34,9 @@ index 9b7d7e15..e062239c 100644
 +        .parent()
 +        .ok_or("crate root has no parent")?
 +        .to_path_buf();
-+    // Each file's tests, read from the walk's own parse before its includes are expanded.
-+    let read = RefCell::new(HashMap::new());
++    // The walker visits in discovery order and returns files in path order. Keep just
++    // their local test names and attributes, before generated includes are expanded.
++    let mut tests = BTreeMap::new();
 +    let files = mod_source::modules::walk_module_files(
 +        "root".into(),
 +        file,
@@ -145,20 +44,17 @@ index 9b7d7e15..e062239c 100644
 +        false,
 +        true,
 +        |path, source| {
-+            let parsed = syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
-+            let mut found = Vec::new();
-+            let result = tests(path, "", &parsed.items, &mut found).map(|()| found);
-+            read.borrow_mut().insert(path.to_path_buf(), result);
-+            expand(root, &manifest, exports, path, parsed)
++            let mut parsed =
++                syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
++            let mut local = Vec::new();
++            collect_tests(path, "", &parsed.items, &mut local)?;
++            tests.insert(path.to_owned(), local);
++            parsed.items = expand_items(root, &manifest, exports, path, parsed.items)?;
++            Ok(parsed)
 +        },
 +    )?;
-+    let read = read.into_inner();
 +    let mut records = String::new();
 +    for file in files {
-+        let found = read[&file.path].as_ref().map_err(String::clone)?;
-+        if found.is_empty() {
-+            continue;
-+        }
 +        let path = file
 +            .path
 +            .canonicalize()
@@ -167,18 +63,21 @@ index 9b7d7e15..e062239c 100644
 +            .strip_prefix(root)
 +            .map_err(|e| format!("{}: {e}", path.display()))?;
 +        let module = if file.module == "root" {
-+            String::new()
++            ""
 +        } else {
-+            let module = file
-+                .module
++            file.module
 +                .strip_prefix("root::")
-+                .ok_or("module walker returned an unexpected root")?;
-+            format!("{module}::")
++                .ok_or("module walker returned an unexpected root")?
 +        };
-+        for test in found {
++        for test in &tests[&file.path] {
++            let name = if module.is_empty() {
++                test.name.clone()
++            } else {
++                format!("{module}::{}", test.name)
++            };
 +            let record = serde_json::json!({
 +                "package": package, "target": target, "path": relative,
-+                "line": test.line, "name": format!("{module}{}", test.name),
++                "line": test.line, "name": name,
 +                "ignored": test.ignored, "reason": test.reason,
 +            });
 +            writeln!(records, "{record}").expect("writing to a string");
@@ -235,7 +134,7 @@ index 9b7d7e15..e062239c 100644
  fn run() -> Result<(), String> {
      let root = std::env::args_os()
          .nth(1)
-@@ -229,44 +338,16 @@ fn run() -> Result<(), String> {
+@@ -216,69 +331,16 @@ fn run() -> Result<(), String> {
      } else {
          None
      };
@@ -251,23 +150,34 @@ index 9b7d7e15..e062239c 100644
 -            .parent()
 -            .ok_or("crate root has no parent")?
 -            .to_path_buf();
+-        // The walker visits in discovery order and returns files in path order. Keep just
+-        // their local test names and attributes, before generated includes are expanded.
+-        let mut tests = BTreeMap::new();
 -        let files = mod_source::modules::walk_module_files(
 -            "root".into(),
 -            file,
 -            directory,
 -            false,
 -            true,
--            |path, source| parse(&root, &manifest, exports.as_ref(), path, source),
+-            |path, source| {
+-                let mut parsed =
+-                    syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
+-                let mut local = Vec::new();
+-                collect_tests(path, "", &parsed.items, &mut local)?;
+-                tests.insert(path.to_owned(), local);
+-                parsed.items =
+-                    expand_items(&root, &manifest, exports.as_ref(), path, parsed.items)?;
+-                Ok(parsed)
+-            },
 -        )?;
 -        for file in files {
 -            let path = file
 -                .path
 -                .canonicalize()
 -                .map_err(|e| format!("{}: {e}", file.path.display()))?;
--            let source =
--                fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
--            let parsed =
--                syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+-            let relative = path
+-                .strip_prefix(&root)
+-                .map_err(|e| format!("{}: {e}", path.display()))?;
 -            let module = if file.module == "root" {
 -                ""
 -            } else {
@@ -275,7 +185,21 @@ index 9b7d7e15..e062239c 100644
 -                    .strip_prefix("root::")
 -                    .ok_or("module walker returned an unexpected root")?
 -            };
--            emit(package, target, &root, &path, module, &parsed.items)?;
+-            for test in &tests[&file.path] {
+-                let name = if module.is_empty() {
+-                    test.name.clone()
+-                } else {
+-                    format!("{module}::{}", test.name)
+-                };
+-                println!(
+-                    "{}",
+-                    serde_json::json!({
+-                        "package": package, "target": target, "path": relative,
+-                        "line": test.line, "name": name,
+-                        "ignored": test.ignored, "reason": test.reason,
+-                    })
+-                );
+-            }
 -        }
 +    let mut input = String::new();
 +    io::stdin()
@@ -392,10 +316,10 @@ index a498e36a..8ab7ce3f 100644
                             for attribute_path in rust_tests.ATTRIBUTE.findall(prefix))
          candidates[start] = rust_tests.Function(match[1], text.count("\n", 0, start) + 1, attributes, prefix, "")
 diff --git a/tools/ci/check_process_tests.py b/tools/ci/check_process_tests.py
-index d4a05200..fccfc47b 100644
+index d95e214f..9d44350f 100644
 --- a/tools/ci/check_process_tests.py
 +++ b/tools/ci/check_process_tests.py
-@@ -78,9 +78,10 @@ def offenders_in(source, listed):
+@@ -163,9 +163,10 @@ def offenders_in(source, listed):
                          for alias in re.findall(rf"{re.escape(short)}(?<!\w{re.escape(short)})\s+as\s+(\w+)", source))]
      # A `Command` in a comment or a string literal is not a constructed process (the bodies checked below are
      # already blanked by rust_tests.functions), so decide this on a comment/string-free view of the source.
@@ -409,7 +333,7 @@ index d4a05200..fccfc47b 100644
              all(part in source for part in name.split("::")) for name in names):
          return []
 diff --git a/tools/ci/rust_tests.py b/tools/ci/rust_tests.py
-index 5bd54ee7..37ca04d7 100644
+index 1bfc12b5..1805bb5c 100644
 --- a/tools/ci/rust_tests.py
 +++ b/tools/ci/rust_tests.py
 @@ -8,6 +8,8 @@ into other files. Used by tools/ci/check_game_boot_tests.py and tools/ci/move_to
@@ -435,7 +359,7 @@ index 5bd54ee7..37ca04d7 100644
  ATTRIBUTE = re.compile(r"#\s*\[\s*((?:\w+\s*::\s*)*\w+)")
  # The attributes that make a function a test: `#[test]`, and the `#[tokio::test]`-style ones of async runtimes.
  # The daily run's mark, and the literal `functions` must keep for `Function.is_daily` to see it.
-@@ -73,6 +80,8 @@ def spaces(text):
+@@ -74,6 +81,8 @@ def spaces(text):
      return NOT_NEWLINE.sub(lambda run: " " * len(run[0]), text)
  
  
@@ -444,7 +368,7 @@ index 5bd54ee7..37ca04d7 100644
  def blank(source, keep=frozenset()):
      """`source` with comments and literal contents replaced by spaces, line breaks kept.
  
-@@ -144,47 +153,51 @@ def matching_brace(text, start):
+@@ -145,47 +154,51 @@ def matching_brace(text, start):
      return len(text)
  
  
@@ -527,6 +451,6 @@ index 5bd54ee7..37ca04d7 100644
 +        prefix = text[prefix_start(text, marks, start):start]
          attributes = tuple(re.sub(r"\s+", "", path) for path in ATTRIBUTE.findall(prefix))
 -        found.append(Function(match[1], text.count("\n", 0, match.start()) + 1, attributes, prefix,
--                              text[brace + 1:end - 1]))
-+        found.append(Function(match[1], line, attributes, prefix, text[brace + 1:end - 1]))
+-                              text[brace + 1:end - 1], text[match.end():brace]))
++        found.append(Function(match[1], line, attributes, prefix, text[brace + 1:end - 1], text[match.end():brace]))
      return found

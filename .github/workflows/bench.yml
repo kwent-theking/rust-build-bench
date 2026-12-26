@@ -126,6 +126,8 @@ jobs:
           MINUTES: ${{ matrix.minutes }}
           AB_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           AB_RUNNER: ${{ matrix.os }}
+          # As Horizon's own test job: the daily tests are left out of the build. No other project knows it.
+          HORIZON_SKIP_DAILY_TESTS: "1"
           PYTHONUTF8: "1"
           PYTHONUNBUFFERED: "1"
         run: |

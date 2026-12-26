@@ -7,7 +7,9 @@ Finds out what makes a Rust project build faster, by measuring it.
 
 It tries known speed-ups one at a time, simple ones first: incremental compilation off, optimised procedural macros,
 the parallel compiler front end, another linker (mold on Linux, rust-lld on Windows). Options that change what is
-built (less debug information) are tried only with `--allow-output-changes`. No file of your project is edited.
+built (less debug information, no link-time optimisation) are tried only with `--allow-output-changes`. What cannot
+change your build, by cargo's own plan, is not tried: a release build has no use for "incremental off". No file of your
+project is edited.
 
 At the end it prints the cargo settings that helped, with the measured gain and its range. Two results from one
 Windows 11 PC, 5 runs per side, everything kept against the untouched project
@@ -114,7 +116,7 @@ what it does not cover: [docs/cache-manager.md](docs/cache-manager.md).
 | `cache/` | the cache manager, and `prove.py`, its proof with the real Cargo |
 | `report/` | turns results into one HTML page |
 | `data/` | reads saved CI runs for the report; the raw files are not in the repository |
-| `horizon/` | experiments and patches for [Horizon](https://github.com/horizon-rust/horizon), used by the `horizon*` workflows |
+| `horizon/` | experiments and patches for [Horizon](https://github.com/horizon-rust/horizon), used by the `horizon*` workflows; `pin.py` moves them all to a newer Horizon commit |
 | `tools/` | the workflow check and helpers for profiling |
 | `tests/` | tests with a fake cargo; no compiler runs |
 

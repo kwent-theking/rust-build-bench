@@ -10,11 +10,14 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "horizon"))
+import pin  # noqa: E402
 
 
 def main() -> None:
     projects = json.loads((ROOT / "projects.json").read_text(encoding="utf-8"))
     assert all(re.fullmatch(r"[0-9a-f]{40}", p["sha"]) for p in projects)
+    assert len(set().union(*pin.pins(ROOT).values())) == 1, "the files name different commits of Horizon: horizon/pin.py"
     flows = {path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
              for path in (ROOT / ".github" / "workflows").glob("*.yml")}
     for name, flow in flows.items():

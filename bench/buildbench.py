@@ -17,6 +17,8 @@ is clearly slower in a state is not tried in the others. Neither happens to the 
 no change is kept on fewer than --runs runs. A warm comparison starts from a build from nothing; when a side's last cold
 run was exactly that, with the same settings, it is not built again.
 
+A change that would leave every compiler call of the command as it is, by cargo's own plan, is not tried.
+
 No file of the project is edited: changes are passed as settings, and the ones that helped are printed at the end.
 
 States: "cold" builds from an empty build folder (downloads are done before); "warm" rebuilds after one source file was
@@ -54,6 +56,8 @@ EARLY_PAIRS = 3  # pairs after which a change that is no faster is dropped
 STATES = ("cold", "warm")
 # Cargo names a library's kind by its crate types, so one with `crate-type = ["cdylib", "rlib"]` is not called "lib".
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+FULL_DEBUG_INFO = {1, 2, "1", "2", "limited", "full"}  # more than line numbers, in the ways cargo may write it
+NO_DEBUG_INFO = {None, 0, "0", "none"}
 CACHING_WRAPPERS = {"sccache", "ccache", "cachepot", "kache"}
 FINISHED, COMPILED = re.compile(rb"\bFinished\b"), re.compile(rb"\b(?:Compiling|Checking|Documenting)\b")
 TEST_RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
@@ -71,12 +75,12 @@ class Change(NamedTuple):
     alters_output: bool = False
 
 
-# From simple to hard.
+# From simple to hard. "{profile}" is the profile that the command builds with: dev, release, test or one of the project's own.
 CHANGES = (
     Change("no-incremental", "Incremental compilation off", "A build that starts from nothing never uses that state.",
            env=(("CARGO_INCREMENTAL", "0"),)),
     Change("optimised-macros", "Build procedural macros optimised", "They run during the build, so they should run fast.",
-           config=("profile.dev.build-override.opt-level=3", "profile.release.build-override.opt-level=3")),
+           config=("profile.{profile}.build-override.opt-level=3",)),
     Change("parallel-front-end", "Parallel compiler front end",
            "One crate is checked on several cores. Needs RUSTC_BOOTSTRAP=1, as the option is not stable yet.",
            rustflags=("-Zthreads=8",), env=(("RUSTC_BOOTSTRAP", "1"),)),
@@ -89,13 +93,16 @@ CHANGES = (
     Change("half-the-jobs", "Half as many crates at once", "Needs less memory. Helps when memory, not the processor, is short.",
            config=(f"build.jobs={max(1, (os.cpu_count() or 2) // 2)}",)),
     Change("unpacked-debug-info", "Leave debug information in its object files", "Skips collecting it into one file.",
-           ("linux", "darwin"), config=('profile.dev.split-debuginfo="unpacked"',), alters_output=True),
+           ("linux", "darwin"), config=('profile.{profile}.split-debuginfo="unpacked"',), alters_output=True),
     Change("line-tables", "Only line numbers as debug information", "Less to write and link; backtraces still work.",
-           config=('profile.dev.debug="line-tables-only"',), alters_output=True),
+           config=('profile.{profile}.debug="line-tables-only"',), alters_output=True),
     Change("plain-dependencies", "No debug information for dependencies", "Your own crates keep theirs.",
-           config=('profile.dev.package."*".debug=false',), alters_output=True),
-    Change("fewer-codegen-units", "16 code units per crate instead of 256", "Fewer, larger pieces to compile and link.",
-           config=("profile.dev.codegen-units=16",), alters_output=True),
+           config=('profile.{profile}.package."*".debug=false',), alters_output=True),
+    Change("fewer-codegen-units", "16 code units per crate",
+           "Fewer, larger pieces than the 256 of an incremental build; more at once than the 1 of many release builds.",
+           config=("profile.{profile}.codegen-units=16",), alters_output=True),
+    Change("no-lto", "No link-time optimisation across crates", "Optimising all crates once more is slow. The program may run slower.",
+           config=("profile.{profile}.lto=false",), alters_output=True),
     Change("mostly-unused", "Generate code of libraries only where it is used", "Big libraries are often used in small part.",
            rustflags=("-Zhint-mostly-unused",), env=(("RUSTC_BOOTSTRAP", "1"),), alters_output=True),
 )
@@ -165,9 +172,21 @@ def flag_place(project: Path) -> str:
     return "target.'cfg(all())'.rustflags"
 
 
-def settings(changes: list[Change], place: str) -> tuple[list[str], dict[str, str]]:
-    """The cargo arguments and environment that switch `changes` on."""
-    config = [line for change in changes for line in change.config]
+def named_profile(command: str) -> str:
+    """The profile that the words of a cargo command ask for."""
+    words = shlex.split(command)
+    own = words[:words.index("--")] if "--" in words else words
+    for word, following in zip(own, [*own[1:], ""]):
+        if word in ("--release", "-r"):
+            return "release"
+        if word.partition("=")[0] == "--profile":
+            return word.partition("=")[2] or following
+    return own[0] if own[0] in ("test", "bench") else "dev"
+
+
+def settings(changes: list[Change], place: str, profile: str = "dev") -> tuple[list[str], dict[str, str]]:
+    """The cargo arguments and environment that switch `changes` on in builds with `profile`."""
+    config = [line.replace("{profile}", profile) for change in changes for line in change.config]
     env = dict(pair for change in changes for pair in change.env)
     flags = [flag for change in changes for flag in change.rustflags]
     if flags and place == "env":
@@ -201,6 +220,11 @@ class Bench:
         self.limit = (args.build_minutes or args.minutes) * 60 or None
         self.commit, self.machine = ab.commit(self.project), ab.machine()
         self.wrapper = caching_wrapper(self.project)
+        self.profile = named_profile(args.command)
+        self.plan = self.planned([])
+        names = {json.loads(unit)[-1]["name"] for unit in self.plan or ()}
+        if len(names) == 1:  # surer than the words: those may be an alias
+            self.profile = names.pop()
         self.log = args.results / f"{args.name}.log"
         self.file = args.results / f"{args.name}.jsonl"
         self.spent: collections.Counter[str] = collections.Counter()
@@ -215,8 +239,33 @@ class Bench:
         self.final = False
         self.batch = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
+    def planned(self, changes: list[Change]) -> list[str] | None:
+        """Every compiler call that cargo plans for the command, with its settings; None when cargo does not say."""
+        config, env = settings(changes, self.place, self.profile)
+        first, *rest = shlex.split(self.args.command)
+        said = ask(self.project, first, "--unit-graph", "-Zunstable-options", *config, *rest,
+                   env={**env, "RUSTC_BOOTSTRAP": "1"})
+        try:
+            graph = json.loads(said or "")
+            return sorted(json.dumps([unit["pkg_id"], unit["target"], unit["mode"], unit["platform"], unit["features"],
+                                      unit["profile"]], sort_keys=True) for unit in graph["units"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def without_effect(self, change: Change) -> bool:
+        """Whether cargo plans the same build with this change. Compiler flags and the number of jobs are not in its plan."""
+        if (self.plan is None or change.rustflags or any(name != "CARGO_INCREMENTAL" for name, _ in change.env)
+                or not all(line.startswith("profile.") for line in change.config)):
+            return False
+        debug_info = {json.loads(unit)[-1].get("debuginfo") for unit in self.plan}
+        if change.id == "line-tables" and not debug_info & FULL_DEBUG_INFO:
+            return True  # there is less already: this would add some
+        if change.id == "unpacked-debug-info" and debug_info <= NO_DEBUG_INFO:
+            return True  # cargo plans another build, but there is nothing to leave unpacked
+        return self.planned([change]) == self.plan
+
     def build(self, side: str, changes: list[Change], command: str) -> tuple[float, int]:
-        config, env = settings(changes, self.place)
+        config, env = settings(changes, self.place, self.profile)
         folder = self.args.work / side
         first, *rest = shlex.split(command)
         # A project can keep its compiled files in a build.build-dir of its own; there a cold build would find them all.
@@ -459,6 +508,7 @@ def judge(results: list[dict[str, Any] | None]) -> tuple[bool | None, str]:
 
 
 def can_try(change: Change, args: argparse.Namespace, only: set[str]) -> bool:
+    """Whether the change was asked for and is possible on this machine."""
     return ((not only or change.id in only) and sys.platform in change.systems
             and (args.allow_output_changes or not change.alters_output)
             and (not change.needs or bool(shutil.which(change.needs))))
@@ -577,17 +627,22 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
     kept = [known[name] for name, verdict in verdicts.items() if verdict["kept"]]
     tried: set[tuple[Any, ...]] = set()
     candidates = [change for change in CHANGES if change.id not in verdicts]
+    idle = {change.id for change in candidates if can_try(change, args, only) and bench.without_effect(change)}
     for change in candidates:
         if (only and change.id not in only) or sys.platform not in change.systems:
             continue
         if (change.alters_output and not args.allow_output_changes) or (change.needs and not shutil.which(change.needs)):
             print(f"{change.title}: not tried ({'changes the output' if change.alters_output else 'not installed'})")
             continue
+        if change.id in idle:
+            print(f"{change.title}: not tried (this command is built the same with it)")
+            continue
         if change[4:7] in tried or no_effect(change, kept):
             print(f"{change.title}: not tried (the same as what was measured or is set already)")
             continue
         tried.add(change[4:7])
-        bench.to_come = sum(1 for later in candidates[candidates.index(change) + 1:] if can_try(later, args, only))
+        bench.to_come = sum(1 for later in candidates[candidates.index(change) + 1:]
+                            if later.id not in idle and can_try(later, args, only))
         print(change.title, flush=True)
         keep, why = bench.measure(change.id, change.title, change.why, states, {"A": kept, "B": [*kept, change]})
         verdicts[change.id] = {"kept": keep, "why": why}
@@ -613,7 +668,7 @@ def measure_all(args: argparse.Namespace, states: list[str], only: set[str]) -> 
         else:
             heading = "Not confirmed by the final comparison. Each helped when it was added"
         print(f"  {why}\n\n{heading}, as cargo settings:")
-        config, env = settings(kept, bench.place)
+        config, env = settings(kept, bench.place, bench.profile)
         print("\n".join([*(f"  {line}" for line in config[1::2]), *(f"  {name}={value} (environment)" for name, value in env.items())]))
     else:
         print("Nothing helped clearly.")
