@@ -250,6 +250,43 @@ class Runs(Folder):
             self.assertEqual(count, 3 + extra)
             self.assertEqual("no time for more runs" in found["no-incremental"]["why"], unsure)
 
+    def simulated(self, seconds: Any, *args: str) -> dict[str, Any]:
+        """The verdicts when a build takes `seconds(incremental off, whether it starts from nothing)` of a simulated clock."""
+        clock = [0.0]
+
+        def build(_: list[str], env: dict[str, str], *__: Any) -> tuple[float, int]:
+            built = Path(env["CARGO_TARGET_DIR"]) / "built"
+            taken = seconds(env.get("CARGO_INCREMENTAL") == "0", not built.exists())
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.touch()
+            clock[0] += taken
+            return taken, 0
+
+        with mock.patch(__name__ + ".declared_time", build), mock.patch.object(ab, "free_ram_mb", lambda: None), \
+                mock.patch.object(time, "monotonic", lambda: clock[0]):
+            self.bench("--tests", "", *args)
+        return self.verdicts()
+
+    def test_the_final_comparison_gets_the_time_of_the_slower_untouched_project(self) -> None:
+        found = self.simulated(lambda off, _: 15 if off else 60,
+                               "--only", "no-incremental,optimised-macros,parallel-front-end",
+                               "--states", "cold", "--minutes", "8.75")
+        self.assertIs(found["parallel-front-end"]["kept"], None)
+        self.assertIs(found["everything"]["kept"], True)
+
+    def test_the_time_to_prepare_warm_runs_is_kept_free(self) -> None:
+        found = self.simulated(lambda off, nothing: 600 if nothing else 30 if off else 60,
+                               "--only", "no-incremental,parallel-front-end", "--states", "warm", "--minutes", "50")
+        self.assertIs(found["parallel-front-end"]["kept"], None)
+        self.assertIs(found["everything"]["kept"], True)
+
+    def test_extra_cold_runs_leave_the_warm_runs_their_time(self) -> None:
+        likely = [48, 48, 72]
+        found = self.simulated(lambda off, nothing: ((likely.pop(0) if likely else 48) if off else 60) if nothing
+                               else 5 if off else 10, "--only", "no-incremental", "--states", "cold,warm", "--minutes", "16")
+        self.assertIs(found["no-incremental"]["kept"], True)
+        self.assertIs(found["everything"]["kept"], True)
+
     def test_a_cold_build_prepares_the_warm_runs(self) -> None:
         for states, extra in (("cold,warm", 0), ("warm", 4)):  # two sides, for the change and for everything
             self.bench("--only", "parallel-front-end", "--states", states, "--tests", "")
