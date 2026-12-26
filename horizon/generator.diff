@@ -1630,7 +1630,7 @@ index 00000000..f78af3dc
 +    }
 +}
 diff --git a/crates/horizon-mod-api-gen/src/replace.rs b/crates/horizon-mod-api-gen/src/replace.rs
-index 0be197a8..1d287cc6 100644
+index 2d89538f..25b282c9 100644
 --- a/crates/horizon-mod-api-gen/src/replace.rs
 +++ b/crates/horizon-mod-api-gen/src/replace.rs
 @@ -894,10 +894,10 @@ pub(crate) fn marked(root: &Path) -> Result<Vec<MarkedFunction>, String> {
@@ -1791,7 +1791,7 @@ index bccad030..33b7e621 100644
      /// target's file under its condition; it has no default file, and none is needed.
      #[test]
 diff --git a/crates/horizon-mod-source/src/modules.rs b/crates/horizon-mod-source/src/modules.rs
-index 68dc6324..a49b5ea9 100644
+index a8f71aa6..e16451e6 100644
 --- a/crates/horizon-mod-source/src/modules.rs
 +++ b/crates/horizon-mod-source/src/modules.rs
 @@ -3,6 +3,7 @@
@@ -1819,8 +1819,8 @@ index 68dc6324..a49b5ea9 100644
      dir: PathBuf,
      every_build: bool,
      include_tests: bool,
--    parse: impl Fn(&Path, &str) -> Result<syn::File, String>,
-+    parse: impl Fn(&Path, &str) -> Result<F, String>,
+-    mut parse: impl FnMut(&Path, &str) -> Result<syn::File, String>,
++    mut parse: impl FnMut(&Path, &str) -> Result<F, String>,
  ) -> Result<Vec<ModuleFile>, String> {
      let mut files = Vec::new();
      let mut pending = vec![(module, path, dir, Vec::new())];
