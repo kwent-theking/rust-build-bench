@@ -1,0 +1,87 @@
+diff --git a/tests/test_tuned_build.py b/tests/test_tuned_build.py
+index 2bbbc4507e..4e5106aac4 100644
+--- a/tests/test_tuned_build.py
++++ b/tests/test_tuned_build.py
+@@ -39,7 +39,7 @@ class TunedBuildTests(unittest.TestCase):
+              patch.object(tuned_build.lab, "ROOT", self.folder), patch.object(tuned_build.lab, "RESOURCES", self.folder), \
+              patch.object(tuned_build.lab, "cargo_target", return_value=self.folder), \
+              patch.object(tuned_build, "play_server"), patch.object(tuned_build, "play_game"), \
+-             patch.object(tuned_build.sys, "argv", ["tuned_build.py"]), patch.object(tuned_build.sys, "platform", "linux"), \
++             patch.object(tuned_build.sys, "argv", ["tuned_build.py"]), \
+              patch.dict(tuned_build.os.environ, RUSTFLAGS="-Ctarget-feature=+crt-static"):
+             tuned_build.os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
+             tuned_build.main()
+@@ -69,13 +69,13 @@ class TunedBuildTests(unittest.TestCase):
+         # Two programs, each run twice in each of the three passes.
+         counts = [f"server-{program}_0-{process}.profraw" for program in (11, 22) for process in range(6)]
+ 
+-        def play(runs, counts):
++        def play(runs, counts, platform="linux"):
+             shutil.rmtree(raw, ignore_errors=True)
+             raw.mkdir()
+             for name in counts:
+                 (raw / name).touch()
+             report.write_text(json.dumps({"runs": runs}))
+-            with patch.object(tuned_build.subprocess, "run"):
++            with patch.object(tuned_build.subprocess, "run"), patch.object(tuned_build.sys, "platform", platform):
+                 tuned_build.play_server(Path("programs"), Path("bots"), report, raw)
+ 
+         play(runs, counts)
+@@ -89,6 +89,11 @@ class TunedBuildTests(unittest.TestCase):
+         for some in (counts[:-1], counts[:6], []):
+             with self.subTest(counts=len(some)), self.assertRaises(SystemExit):
+                 play(runs, some)
++        # On Windows the game's `--help` writes no counts.
++        play(runs, counts[3:], "win32")
++        for some in (counts, counts[4:], counts[3:-1]):
++            with self.subTest(windows=len(some)), self.assertRaises(SystemExit):
++                play(runs, some, "win32")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tools/server_bench.py b/tools/server_bench.py
+index b9d056de6b..57706b80e3 100755
+--- a/tools/server_bench.py
++++ b/tools/server_bench.py
+@@ -251,6 +251,8 @@ GUEST_STACK = (128 + 8) * 1024 * 1024
+ def stack_rss(root):
+     """The guest-sized thread stacks of the tree (horizon_guest_stack, 136 MiB reserved each) from
+     /proc/<pid>/smaps: how many, and the bytes of them resident. Linux only, else None."""
++    if not Path('/proc/self/smaps').exists():
++        return None
+     count = rss = 0
+     for pid in tree_pids(root):
+         try:
+diff --git a/tools/tuned_build.py b/tools/tuned_build.py
+index a7f151b6d5..d64016610b 100644
+--- a/tools/tuned_build.py
++++ b/tools/tuned_build.py
+@@ -111,12 +111,14 @@ def play_server(programs: Path, bots: Path, out: Path, raw: Path) -> None:
+         if wrong or run.get("bots_joined") != run["bots"]:
+             raise SystemExit(f"the server's recording is incomplete ({run['behaviour']}, {run.get('bots_joined')} of "
+                              f"{run['bots']} bots joined): {wrong}. Report: {out}")
+-    # In each pass horizon-server and the game under it run twice: to import the settings, and to play. A process that
+-    # crashed, even while it was stopping, wrote no counts.
++    # In each pass horizon-server runs twice, to import the settings and to play, and so does the game: `--help`, to see
++    # that it starts, and to play. A process that crashed, even while it was stopping, wrote no counts. Nor does the game's
++    # `--help` on Windows: it ends with std::process::exit, which skips the writing there.
++    game = len(PASSES) if sys.platform == "win32" else 2 * len(PASSES)
+     written = Counter(file.name.split("-")[1] for file in raw.glob("server-*.profraw"))
+-    if sorted(written.values()) != [2 * len(PASSES)] * 2:
+-        raise SystemExit(f"horizon-server and the game should each have written counts {2 * len(PASSES)} times to {raw}, "
+-                         f"not {sorted(written.values())}")
++    if sorted(written.values()) != [game, 2 * len(PASSES)]:
++        raise SystemExit(f"the game should have written counts {game} times to {raw} and horizon-server {2 * len(PASSES)} "
++                         f"times, not {sorted(written.values())}")
+ 
+ 
+ def play_game(programs: Path, raw: Path) -> None:
+@@ -208,8 +210,6 @@ def main() -> int:
+             parser.error(f"{recording}: no such recording")
+     else:
+         # Asked for now, not after half an hour of building.
+-        if sys.platform == "win32":
+-            parser.error("server_bench.py needs `ps`: make the recording on Linux or macOS")
+         merge = profdata()
+         if not lab.RESOURCES.is_dir():
+             parser.error(f"{lab.RESOURCES}: the game files aren't prepared (docs/parity-workflow.md)")
