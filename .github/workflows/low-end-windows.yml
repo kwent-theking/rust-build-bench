@@ -1,0 +1,49 @@
+# Two Windows builds of Horizon from one base, for a before/after test on a real graphics card.
+name: low-end windows
+on:
+  push:
+    branches: [claude/project-thread-i35fnv]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: old
+            ref: e8b7c0535ae1215124d88aca4ef44f64091eede6
+          - name: new
+            ref: 1bd63d5b4f02fa1c32b364355d33a2447afa4b89
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_NET_RETRY: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kwent-theking/horizon
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - id: rust
+        shell: bash
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --locked --release -p horizon-game --bin horizon-client -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare
+          mkdir out
+          cp target/release/horizon-client.exe target/release/horizon-ctl.exe target/release/horizon-prepare.exe out/
+          (cd out && ./horizon-client.exe --version && ./horizon-ctl.exe --help | head -5 && sha256sum *.exe > sha256.txt && cat sha256.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-windows-${{ matrix.name }}
+          path: out
+          retention-days: 7
+          if-no-files-found: error
