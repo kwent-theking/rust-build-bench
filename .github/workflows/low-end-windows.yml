@@ -3,6 +3,7 @@ name: low-end windows
 on:
   push:
     branches: [claude/project-thread-i35fnv]
+    paths: [.github/workflows/low-end-windows.yml]
 permissions:
   contents: read
 jobs:
@@ -41,10 +42,13 @@ jobs:
           cargo build --locked --release -p horizon-game --bin horizon-client -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare
           mkdir out
           cp target/release/horizon-client.exe target/release/horizon-ctl.exe target/release/horizon-prepare.exe out/
-          (cd out && ./horizon-client.exe --version && ./horizon-ctl.exe --help | head -5 && sha256sum *.exe > sha256.txt && cat sha256.txt)
+          (cd out && sha256sum *.exe > sha256.txt && cat sha256.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: horizon-windows-${{ matrix.name }}
           path: out
           retention-days: 7
           if-no-files-found: error
+      - name: Every program starts
+        shell: bash
+        run: cd out && for p in horizon-client horizon-ctl horizon-prepare; do ./$p.exe --help > /dev/null || { echo "$p does not start"; exit 1; }; done
