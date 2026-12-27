@@ -1,0 +1,172 @@
+# Can Horizon's tuned (profile-guided) build work on Windows? A recording made there against a translated one from Linux.
+# The game's files are downloaded on the runner and never leave it: artifacts hold programs built from source, and
+# recordings (names and counts of Horizon's functions).
+name: horizon windows tuned
+on:
+  push:
+    branches: [claude/project-thread-qfzdlo]
+    paths: [.github/workflows/horizon-windows-tuned.yml, horizon/windows/**]
+permissions:
+  contents: read
+concurrency:
+  group: horizon-windows-tuned
+  cancel-in-progress: false
+env:
+  SHA: 5bec7ec909a6b0be970a07f69246025a5d21acda
+  RUST: 1.99.1
+  GAME: 26.4.1
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: windows-normal, os: windows-latest, how: ""}
+          - {name: windows-count, os: windows-latest, how: --count}
+          - {name: linux-count, os: ubuntu-24.04, how: --count}
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: ${{ startsWith(matrix.name, 'windows') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - name: Machine
+        run: |
+          df -h . ; python -m pip install -q psutil || pip install --break-system-packages -q psutil
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxfixes-dev libxtst-dev > /dev/null
+            sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+          fi
+          python -c "import psutil; print(psutil.cpu_count(), psutil.virtual_memory(), psutil.swap_memory())"
+      - name: Bots
+        run: python scripts/horizon/windows/step.py hz bots out
+      - name: Build
+        run: python scripts/horizon/windows/step.py hz build out ${{ matrix.how }}
+      - run: ls -la out && cat out/build.json && df -h .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "${{ matrix.name }}", path: out, retention-days: 7, if-no-files-found: error}
+
+  play:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: windows, os: windows-latest}
+          - {name: linux, os: ubuntu-24.04}
+    name: play ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@v5
+        with: {name: "${{ matrix.name }}-count", path: programs}
+      - name: Game files, only on this machine
+        run: |
+          python -m pip install -q psutil || pip install --break-system-packages -q psutil
+          [ "$RUNNER_OS" = Linux ] && { chmod +x programs/horizon-*; sudo apt-get update -qq; sudo apt-get install -y -qq xvfb mesa-vulkan-drivers libasound2t64 libxkbcommon-x11-0 > /dev/null; }
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          LLVM_PROFILE_FILE=ignored.profraw programs/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -8
+      - name: Play
+        run: |
+          show=; [ "$RUNNER_OS" = Linux ] && show="xvfb-run -a"
+          $show python scripts/horizon/windows/step.py hz play programs out 2>&1 | cut -c1-600
+          exit "${PIPESTATUS[0]}"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "recording-${{ matrix.name }}", path: out/play.profdata, retention-days: 7}
+
+  tuned:
+    needs: play
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [windows, linux]
+    name: build windows with the ${{ matrix.from }} recording
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/download-artifact@v5
+        with: {name: recording-windows, path: windows}
+      - if: matrix.from == 'linux'
+        uses: actions/download-artifact@v5
+        with: {name: recording-linux, path: linux}
+      - name: Recording
+        run: |
+          python -m pip install -q psutil
+          tool="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe"
+          if [ "${{ matrix.from }}" = linux ]; then
+            python scripts/horizon/windows/translate.py "$tool" linux/play.profdata windows/play.profdata use.profdata
+          else mv windows/play.profdata use.profdata; fi
+          "$tool" show use.profdata | tail -6
+      - name: Build
+        run: python scripts/horizon/windows/step.py hz build out --use use.profdata
+      - run: cat out/build.json; for f in out/horizon-client.exe out/horizon-server.exe; do python hz/tools/check_imports.py "$f"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "windows-tuned-${{ matrix.from }}", path: out, retention-days: 7, if-no-files-found: error}
+
+  bench:
+    needs: tuned
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    name: compare on machine ${{ matrix.machine }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@v5
+        with: {pattern: windows-*, path: builds}
+      - name: Game files, only on this machine
+        run: |
+          python -m pip install -q psutil numpy
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          builds/windows-normal/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -8
+      - name: Compare
+        run: |
+          list="normal=builds/windows-normal"
+          for from in windows linux; do
+            [ -d "builds/windows-tuned-$from" ] && { cp builds/windows-normal/horizon-bots.exe "builds/windows-tuned-$from/"; list="$list $from=builds/windows-tuned-$from"; }
+          done
+          python scripts/horizon/windows/bench.py hz 5 bench $list
