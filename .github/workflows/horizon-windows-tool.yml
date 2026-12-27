@@ -1,5 +1,5 @@
 # Horizon's own tools/tuned_build.py from start to end on Windows, with horizon/tuned-windows.patch on it.
-# First, quickly: which starts of the counting game write their counts there?
+# Run 52178207924 showed: the game's --help writes no counts there (std::process::exit), a server's does.
 name: horizon windows tuned tool
 on:
   push:
@@ -10,28 +10,47 @@ permissions:
   actions: read
 env:
   BUILDS: 52157511617
+  SHA: 5bec7ec909a6b0be970a07f69246025a5d21acda
+  RUST: 1.99.1
+  GAME: 26.4.1
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+  RUSTFLAGS: -C target-feature=+crt-static
 defaults:
   run:
     shell: bash
 jobs:
-  help:
-    name: counts of --help
+  tool:
+    name: the whole tool
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 300
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - run: git -C hz apply --ignore-whitespace ../scripts/horizon/tuned-windows.patch && git -C hz diff --stat
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 25}
       - uses: actions/download-artifact@v5
-        with: {name: windows-count, path: programs, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
-      - shell: python
+        with: {name: windows-normal, path: normal, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - name: Game files, only on this machine
         run: |
-          import os, pathlib, subprocess
-          raw = pathlib.Path("raw").resolve(); raw.mkdir()
-          def look(name, command, **more):
-              env = {**os.environ, "LLVM_PROFILE_FILE": str(raw / f"{name}-%m-%p.profraw")}
-              done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", **more)
-              print(name, "exit", done.returncode, "out", len(done.stdout), repr(done.stderr[-600:]), [(f.name, f.stat().st_size) for f in raw.glob(f"{name}-*")], flush=True)
-          game, server = (str(pathlib.Path("programs", f"horizon-{n}.exe").resolve()) for n in ("client", "server"))
-          look("help", [game, "--help"])
-          look("helpnowindow", [game, "--help"], creationflags=subprocess.CREATE_NO_WINDOW)
-          look("api", [game, "--launch-api"])
-          look("wrong", [game, "--no-such-option"])
-          look("server", [server, "--help"])
+          python -m pip install -q psutil
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          normal/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -8
+          df -h .
+      - name: The tests
+        run: cd hz && python -m unittest tests.test_tuned_build tests.test_server_bench
+      - name: The tool
+        run: python scripts/horizon/tuned_whole.py hz 2>&1 | cut -c1-600; exit "${PIPESTATUS[0]}"
+      - if: ${{ !cancelled() }}
+        run: df -h . ; ls -la hz/target/tuned hz/target/tuned/*/release/*.exe; cat hz/target/tuned/server.json | head -c 6000
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: tool-programs, path: "hz/target/tuned/*/release/horizon-*.exe", retention-days: 7, if-no-files-found: error}
