@@ -1,5 +1,6 @@
 # Downloads the player's own copy of the game's files to a folder outside the checkout.
 import concurrent.futures as cf, hashlib, json, pathlib, sys, urllib.request
+SYSTEM = "windows" if sys.platform == "win32" else "linux"
 out, version = pathlib.Path(sys.argv[1]), sys.argv[2]
 def get(url, path=None, sha1=None):
     for attempt in range(4):
@@ -23,7 +24,7 @@ jobs = [(d["client"]["url"], folder / f"{version}.jar", d["client"]["sha1"]),
 def wanted(lib):
     ok = not lib.get("rules")
     for r in lib.get("rules", []):
-        if r.get("os", {}).get("name", "linux") == "linux" and "arch" not in r.get("os", {}): ok = r["action"] == "allow"
+        if r.get("os", {}).get("name", SYSTEM) == SYSTEM and "arch" not in r.get("os", {}): ok = r["action"] == "allow"
     return ok
 for lib in info["libraries"]:
     a = lib.get("downloads", {}).get("artifact")
