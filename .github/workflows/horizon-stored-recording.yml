@@ -1,0 +1,129 @@
+# Horizon's tuned build with a stored recording of an earlier commit, on Linux and Windows, next to a normal build:
+# how long each takes, and how fast the game is. And: where the time goes when a recording is played on Windows.
+# The game's files are downloaded on the runner and never leave it.
+name: horizon stored recording
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-stored-recording.yml, horizon/windows/**]
+permissions:
+  contents: read
+  actions: read
+env:
+  SHA: ffc3666b2c889805fad0d345ae4e5cb64e63a31f
+  RECORDED: 5bec7ec909a6b0be970a07f69246025a5d21acda
+  RUST: 1.99.1
+  GAME: 26.4.1
+  BUILDS: 52157511617 # counting programs, and the Linux recording
+  WINDOWS: 52164876811 # the Windows recording
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        how: [normal, stored]
+    name: build ${{ matrix.how }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      HOW: ${{ matrix.how }}
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - name: Machine
+        run: |
+          python -m pip install -q psutil || pip install --break-system-packages -q psutil
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxfixes-dev libxtst-dev > /dev/null
+            sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+          fi
+          cd hz && cargo fetch --locked
+      - if: matrix.how == 'stored' && matrix.os == 'ubuntu-24.04'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: recording-linux, path: recording, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - if: matrix.how == 'stored' && matrix.os == 'windows-latest'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: recording-windows, path: recording, run-id: "${{ env.WINDOWS }}", github-token: "${{ github.token }}"}
+      - name: Build
+        run: python scripts/horizon/windows/whole.py hz "$HOW" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "${{ matrix.how }}-${{ matrix.os }}", path: out, retention-days: 7, if-no-files-found: error}
+
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        machine: [1, 2]
+    name: compare on ${{ matrix.os }}, machine ${{ matrix.machine }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      OS: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {pattern: "*-${{ matrix.os }}", path: builds}
+      - name: Compare
+        run: |
+          python -m pip install -q psutil numpy || pip install --break-system-packages -q psutil numpy
+          chmod +x builds/*/horizon-*
+          for how in stored; do cp builds/normal-$OS/horizon-bots* builds/$how-$OS/; done
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          builds/normal-$OS/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -3
+          python scripts/horizon/windows/bench.py hz 5 bench normal=builds/normal-$OS stored=builds/stored-$OS
+
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        options: ["", "--width 320 --height 180"]
+    name: play on Windows ${{ matrix.options }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      OPTIONS: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.RECORDED }}", path: hz, persist-credentials: false}
+      - run: git -C hz apply --ignore-whitespace ../scripts/horizon/tuned-windows.patch
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: windows-count, path: programs, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - name: Play
+        run: |
+          python -m pip install -q psutil
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          LLVM_PROFILE_FILE=ignored.profraw programs/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -3
+          python scripts/horizon/windows/play_times.py hz programs out $OPTIONS 2>&1 | grep -v '^Horizon'
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "played ${{ matrix.options }}", path: out/play.profdata, retention-days: 7}
