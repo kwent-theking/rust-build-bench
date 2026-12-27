@@ -6,7 +6,7 @@
 Finds out what makes a Rust project build faster, by measuring it.
 
 It tries known speed-ups one at a time, simple ones first: incremental compilation off, optimised procedural macros,
-the parallel compiler front end, another linker (mold on Linux, rust-lld on Windows). Options that change what is
+the parallel compiler front end, large memory pages for the compiler (Linux), another linker (mold on Linux, rust-lld on Windows). Options that change what is
 built (less debug information, no link-time optimisation) are tried only with `--allow-output-changes`. What cannot
 change your build, by cargo's own plan, is not tried: a release build has no use for "incremental off". No file of your
 project is edited.
@@ -24,7 +24,7 @@ Your project and machine will give other numbers; that is why the tool measures.
 
 Contents: [run it locally](#quick-start-locally) · [run it in GitHub Actions](#quick-start-in-github-actions) ·
 [cold, warm, A and B](#cold-warm-a-and-b) · [how a change is judged](#how-a-change-is-judged) · [limits](#limits) ·
-[cache manager](#cache-manager) · [what is where](#what-is-where) · [contributing](#contributing) · [licence](#licence)
+[cache manager](#cache-manager) · [Horizon's release build](#horizons-release-build) · [what is where](#what-is-where) · [contributing](#contributing) · [licence](#licence)
 
 ## Quick start, locally
 
@@ -108,6 +108,12 @@ tests run both ways and must give the same results.
 version of an updated library. It lists by default and deletes only with `--apply`. How to use it, how it decides and
 what it does not cover: [docs/cache-manager.md](docs/cache-manager.md).
 
+## Horizon's release build
+
+`horizon/release.py` builds Horizon's four release programs in 13 min 30 s in place of 25 min 6 s, and with 10.9 GB of memory at
+its peak in place of 14.2 GB (one run each, 4 cores). It uses a recording of the running game, which also makes the game a little
+faster. How to use it, what was measured and what did not help: [docs/horizon-release.md](docs/horizon-release.md).
+
 ## What is where
 
 | Folder | What it holds |
@@ -116,7 +122,7 @@ what it does not cover: [docs/cache-manager.md](docs/cache-manager.md).
 | `cache/` | the cache manager, and `prove.py`, its proof with the real Cargo |
 | `report/` | turns results into one HTML page |
 | `data/` | reads saved CI runs for the report; the raw files are not in the repository |
-| `horizon/` | experiments and patches for [Horizon](https://github.com/horizon-rust/horizon), used by the `horizon*` workflows; `pin.py` moves them all to a newer Horizon commit |
+| `horizon/` | experiments and patches for [Horizon](https://github.com/horizon-rust/horizon), used by the `horizon*` workflows; `release.py` and `record.py` are its [faster release build](docs/horizon-release.md); `pin.py` moves the patches and workflows to a newer Horizon commit |
 | `tools/` | the workflow check and helpers for profiling |
 | `tests/` | tests with a fake cargo; no compiler runs |
 
