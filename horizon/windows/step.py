@@ -56,7 +56,7 @@ def build(out, how="", recording=""):
 
 def bots(out):
     out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cargo", "build", "--profile", "fast", "--locked", "-p", "horizon-bots"], check=True,
+    subprocess.run(["cargo", "build", "--profile", "fast", "--locked", "-p", "horizon-bots"], cwd=HORIZON, check=True,
                    env={**os.environ, "CARGO_TARGET_DIR": str(HORIZON / "target/bots")})
     shutil.copy2(lab.binary(HORIZON / "target/bots/fast", "horizon-bots"), out)
 
