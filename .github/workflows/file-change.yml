@@ -1,0 +1,38 @@
+name: file change
+on:
+  push:
+    branches: [claude/project-thread-i35fnv]
+    paths: [tools/file-change/**, .github/workflows/file-change.yml]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test && cargo build
+        working-directory: tools/file-change
+      - name: FAT volume (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = New-VHD -Path "$env:RUNNER_TEMP\fat.vhdx" -SizeBytes 200MB -ErrorAction SilentlyContinue
+          if (-not $d) {
+            "create vdisk file=$env:RUNNER_TEMP\fat.vhd maximum=200`nattach vdisk`ncreate partition primary`nformat fs=fat32 quick`nassign letter=Q" | Set-Content d.txt
+            diskpart /s d.txt
+          } else {
+            Mount-VHD $d.Path -Passthru | Initialize-Disk -PassThru | New-Partition -UseMaximumSize -DriveLetter Q | Format-Volume -FileSystem FAT32
+          }
+          tools\file-change\target\debug\fc.exe $env:TEMP Q:\
+      - name: FAT volume (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil create -size 50m -fs MS-DOS -volname FATVOL fat.dmg && hdiutil attach fat.dmg
+          tools/file-change/target/debug/fc "$TMPDIR" /Volumes/FATVOL
+      - name: FAT volume (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          truncate -s 50M fat.img && mkfs.vfat fat.img && mkdir fat && sudo mount -o loop,uid=$(id -u) fat.img fat
+          tools/file-change/target/debug/fc /tmp fat
