@@ -17,6 +17,7 @@ env:
   RUST: 1.99.1
   # The run whose programs and Linux recording are used again, so that a later step can be repeated without them.
   BUILDS: 52157511617
+  WINDOWS: 52164876811 # with the Windows recording and the build that uses it
   GAME: 26.4.1
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 5
@@ -67,7 +68,7 @@ jobs:
 
   play:
     needs: build
-    if: ${{ !cancelled() }}
+    if: false # done in WINDOWS
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [windows, linux]
+        from: [linux]
     name: build windows with the ${{ matrix.from }} recording
     runs-on: windows-latest
     timeout-minutes: 180
@@ -123,7 +124,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
       - uses: actions/download-artifact@v5
-        with: {name: recording-windows, path: windows}
+        with: {name: recording-windows, path: windows, run-id: "${{ env.WINDOWS }}", github-token: "${{ github.token }}"}
       - if: matrix.from == 'linux'
         uses: actions/download-artifact@v5
         with: {name: recording-linux, path: linux, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
@@ -162,6 +163,8 @@ jobs:
         with: {pattern: windows-*, path: builds}
       - uses: actions/download-artifact@v5
         with: {name: windows-normal, path: builds/windows-normal, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v5
+        with: {name: windows-tuned-windows, path: builds/windows-tuned-windows, run-id: "${{ env.WINDOWS }}", github-token: "${{ github.token }}"}
       - name: Game files, only on this machine
         run: |
           python -m pip install -q psutil numpy

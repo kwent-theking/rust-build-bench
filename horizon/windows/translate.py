@@ -36,7 +36,7 @@ def count(body):
 
 def main(tool, source, like, out):
     def text(path):
-        return subprocess.run([tool, "merge", "--text", path, "-o", "-"], check=True, capture_output=True).stdout.decode()
+        return subprocess.run([tool, "merge", "--text", path, "-o", "-"], check=True, capture_output=True).stdout.decode().replace("\r\n", "\n")
 
     there = collections.defaultdict(list)
     ran_there = {}
