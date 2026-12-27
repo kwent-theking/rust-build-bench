@@ -1,0 +1,50 @@
+# Two Windows builds of Horizon, before and after the mob speedup, for FPS on a real graphics card.
+name: mob fps windows
+on:
+  push:
+    branches: [claude/project-thread-kif4td]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: before
+            ref: f3ccbed8a74da516cb7b3d8941d1e643541cec67
+          - name: after
+            ref: 0b0256a472dbd8696deb70c5b74d462865bce887
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_NET_RETRY: 5
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kwent-theking/horizon
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - id: rust
+        shell: bash
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --locked --release -p horizon-game --bin horizon-client -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare
+          mkdir out
+          cp target/release/horizon-client.exe target/release/horizon-ctl.exe target/release/horizon-prepare.exe out/
+          (cd out && ./horizon-client.exe --version && ./horizon-ctl.exe --help | head -5 && sha256sum *.exe > sha256.txt && cat sha256.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-mobs-windows-${{ matrix.name }}
+          path: out
+          retention-days: 7
+          if-no-files-found: error
