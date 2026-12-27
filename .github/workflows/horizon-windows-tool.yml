@@ -1,0 +1,37 @@
+# Horizon's own tools/tuned_build.py from start to end on Windows, with horizon/tuned-windows.patch on it.
+# First, quickly: which starts of the counting game write their counts there?
+name: horizon windows tuned tool
+on:
+  push:
+    branches: [claude/project-thread-qfzdlo]
+    paths: [.github/workflows/horizon-windows-tool.yml, horizon/tuned-windows.patch]
+permissions:
+  contents: read
+  actions: read
+env:
+  BUILDS: 52157511617
+defaults:
+  run:
+    shell: bash
+jobs:
+  help:
+    name: counts of --help
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v5
+        with: {name: windows-count, path: programs, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - shell: python
+        run: |
+          import os, pathlib, subprocess
+          raw = pathlib.Path("raw").resolve(); raw.mkdir()
+          def look(name, command, **more):
+              env = {**os.environ, "LLVM_PROFILE_FILE": str(raw / f"{name}-%m-%p.profraw")}
+              done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", **more)
+              print(name, "exit", done.returncode, "out", len(done.stdout), repr(done.stderr[-600:]), [(f.name, f.stat().st_size) for f in raw.glob(f"{name}-*")], flush=True)
+          game, server = (str(pathlib.Path("programs", f"horizon-{n}.exe").resolve()) for n in ("client", "server"))
+          look("help", [game, "--help"])
+          look("helpnowindow", [game, "--help"], creationflags=subprocess.CREATE_NO_WINDOW)
+          look("api", [game, "--launch-api"])
+          look("wrong", [game, "--no-such-option"])
+          look("server", [server, "--help"])
