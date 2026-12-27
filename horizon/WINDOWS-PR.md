@@ -29,4 +29,8 @@ All 5,929 chunks had the same blocks and biomes. The frame rate was not measured
 - `server_bench.py` read `/proc` on Windows, so whole runs failed there.
 - The game writes its counts 3 times on Windows, not 6: its `--help` ends with `std::process::exit`, which skips the writing
   there (checked in run 52178207924).
-- Still open: is a recording from Linux, translated for Windows, any good? Run 52174618857, jobs "compare on machine", `=== mean`.
+- Run 52174618857 repeated normal against tuned on two machines (23:07 UTC): /pregen 441 to 462 and 434 to 475 chunks/s (middle of
+  5 runs), CPU per chunk 6 and 8% less, worlds equal. The mob part was no use: 12.3 (1 run) against 11.0 to 13.6 (3 runs) on one
+  machine, no tuned run on the other, because of the /proc bug.
+- That run left out the build with the translated Linux recording (it was unpacked to the wrong folder). That build is 240 MB, no
+  smaller than the normal one. The newest run of the workflow "horizon windows tuned" compares all three, with the /proc bug fixed.

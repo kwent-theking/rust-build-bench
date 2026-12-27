@@ -18,6 +18,7 @@ env:
   # The run whose programs and Linux recording are used again, so that a later step can be repeated without them.
   BUILDS: 52157511617
   WINDOWS: 52164876811 # with the Windows recording and the build that uses it
+  LINUX: 52174618857 # the build that uses the translated Linux recording
   GAME: 26.4.1
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 5
@@ -106,7 +107,7 @@ jobs:
 
   tuned:
     needs: play
-    if: ${{ !cancelled() }}
+    if: false # done in WINDOWS and LINUX
     strategy:
       fail-fast: false
       matrix:
@@ -160,7 +161,7 @@ jobs:
       - uses: actions/setup-java@v5
         with: {distribution: temurin, java-version: 25}
       - uses: actions/download-artifact@v5
-        with: {pattern: windows-*, path: builds}
+        with: {name: windows-tuned-linux, path: builds/windows-tuned-linux, run-id: "${{ env.LINUX }}", github-token: "${{ github.token }}"}
       - uses: actions/download-artifact@v5
         with: {name: windows-normal, path: builds/windows-normal, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
       - uses: actions/download-artifact@v5
@@ -173,8 +174,9 @@ jobs:
           builds/windows-normal/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -8
       - name: Compare
         run: |
+          git -C hz apply --ignore-whitespace ../scripts/horizon/tuned-windows.patch # server_bench.py without /proc
           list="normal=builds/windows-normal"
           for from in windows linux; do
-            [ -d "builds/windows-tuned-$from" ] && { cp builds/windows-normal/horizon-bots.exe "builds/windows-tuned-$from/"; list="$list $from=builds/windows-tuned-$from"; }
+            { cp builds/windows-normal/horizon-bots.exe "builds/windows-tuned-$from/"; list="$list $from=builds/windows-tuned-$from"; } || exit 1
           done
           python scripts/horizon/windows/bench.py hz 5 bench $list
