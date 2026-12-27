@@ -1,7 +1,7 @@
 //! Whether a file was changed: evidence that its size and modification time,
 //! which a copy or a restored backup puts back, can't give.
 
-use std::path::Path;
+use std::{fs::File, io, path::Path};
 
 /// A file's number on its volume and when the file system last changed the
 /// file, its contents or its times alike, in nanoseconds since 1970. No copy,
@@ -12,22 +12,37 @@ pub struct FileChange {
     pub time: i64,
 }
 
-/// `None` on a file system that isn't known to keep a change time of its own:
-/// FAT and exFAT have none, and FUSE and network ones may make one up.
+/// `path` opened to ask about, not to read.
+#[cfg(not(windows))]
+pub fn open(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// `path` opened to ask about, not to read: no virus scanner looks into it.
+#[cfg(windows)]
+pub fn open(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    File::options().access_mode(FILE_READ_ATTRIBUTES).open(path)
+}
+
+/// Of the open file itself, wherever its path leads by now. `None` on a file
+/// system that isn't known to keep a change time of its own: FAT and exFAT
+/// have none, and FUSE and network ones may make one up.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-pub fn file_change(path: &Path) -> Option<FileChange> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+pub fn file_change(file: &File) -> Option<FileChange> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `name` ends in NUL and `info` is writable for the whole call.
-    if unsafe { libc::statfs(name.as_ptr(), info.as_mut_ptr()) } != 0 {
+    // SAFETY: `file` keeps the descriptor open and `info` is writable for the
+    // whole call.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
         return None;
     }
-    // SAFETY: a successful `statfs` filled it in.
+    // SAFETY: a successful `fstatfs` filled it in.
     if !keeps_change_times(&unsafe { info.assume_init() }) {
         return None;
     }
-    let file = std::fs::metadata(path).ok()?;
+    let file = file.metadata().ok()?;
     Some(FileChange {
         id: file.ino(),
         time: file
@@ -60,21 +75,17 @@ fn keeps_change_times(volume: &libc::statfs) -> bool {
     name.starts_with(b"apfs\0") || name.starts_with(b"hfs\0")
 }
 
-/// `None` on a file system that isn't known to keep a change time of its own
-/// (FAT, exFAT).
+/// Of the open file itself, wherever its path leads by now. `None` on a file
+/// system that isn't known to keep a change time of its own (FAT, exFAT).
 #[cfg(windows)]
-pub fn file_change(path: &Path) -> Option<FileChange> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+pub fn file_change(file: &File) -> Option<FileChange> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
     };
     /// 1 January 1970 as a `FILETIME`, which counts 100 ns since 1601.
     const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)
-        .ok()?;
     let handle = file.as_raw_handle();
     let mut volume = [0u16; 16];
     // SAFETY: `file` keeps the handle open, `volume` is writable for the length
@@ -114,10 +125,7 @@ pub fn file_change(path: &Path) -> Option<FileChange> {
     }
     Some(FileChange {
         id: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-        time: times
-            .ChangeTime
-            .checked_sub(UNIX_EPOCH)?
-            .checked_mul(100)?,
+        time: times.ChangeTime.checked_sub(UNIX_EPOCH)?.checked_mul(100)?,
     })
 }
 
@@ -127,7 +135,7 @@ pub fn file_change(path: &Path) -> Option<FileChange> {
     target_vendor = "apple",
     windows
 )))]
-pub fn file_change(_path: &Path) -> Option<FileChange> {
+pub fn file_change(_file: &File) -> Option<FileChange> {
     None
 }
 
@@ -136,16 +144,30 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        path::PathBuf,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn change_of(path: &Path) -> Option<FileChange> {
+        file_change(&open(path).unwrap())
+    }
 
     /// The two ways to put other contents under a file's size and modification
     /// time: written over it, and moved into its place.
     #[test]
     fn restoring_the_modification_time_does_not_hide_a_change() {
-        let dir = std::env::temp_dir().join(format!("horizon-file-change-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (file, other) = (dir.join("file"), dir.join("other"));
+        let dir = Folder(
+            std::env::temp_dir().join(format!("horizon-file-change-{}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
+        let (file, other) = (dir.0.join("file"), dir.0.join("other"));
         let old = SystemTime::now() - Duration::from_secs(86_400);
         let write = |path: &Path, text: &str| {
             fs::write(path, text).unwrap();
@@ -153,8 +175,7 @@ mod tests {
             open.set_modified(old).unwrap();
         };
         write(&file, "one");
-        let Some(first) = file_change(&file) else {
-            fs::remove_dir_all(&dir).unwrap();
+        let Some(first) = change_of(&file) else {
             // Only a temporary folder on such a file system may say so.
             assert_eq!(std::env::var_os("CI"), None, "no change time here");
             return;
@@ -162,17 +183,30 @@ mod tests {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let age = now.as_nanos() as i64 - first.time;
         assert!((-1_000_000_000..60_000_000_000).contains(&age), "{age}");
-        assert_eq!(file_change(&file), Some(first), "reading changes nothing");
+        let mut reading = File::open(&file).unwrap();
+        assert_eq!(io::read_to_string(&mut reading).unwrap(), "one");
+        assert_eq!(
+            file_change(&reading),
+            Some(first),
+            "reading changes nothing"
+        );
+        assert_eq!(change_of(&file), Some(first), "reading changes nothing");
 
-        // Longer than any file system's time step here.
-        std::thread::sleep(Duration::from_millis(50));
-        write(&file, "two");
-        let second = file_change(&file).unwrap();
-        assert_ne!(second, first);
+        // Until the file system's next time step, a second on some.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let second = loop {
+            write(&file, "two");
+            let second = change_of(&file).unwrap();
+            if second != first {
+                break second;
+            }
+            assert!(Instant::now() < deadline, "the change time stands still");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         write(&other, "six");
         fs::rename(&other, &file).unwrap();
-        assert_ne!(file_change(&file).unwrap(), second);
+        assert_ne!(change_of(&file).unwrap(), second);
+        assert_eq!(file_change(&reading).unwrap().id, first.id);
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), old);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
