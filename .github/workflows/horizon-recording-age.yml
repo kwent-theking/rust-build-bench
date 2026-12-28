@@ -1,4 +1,4 @@
-# How long a recording for Horizon's tuned build stays good: recordings of commits 3, 7 and 14 days older than
+# How long a recording for Horizon's tuned build stays good: recordings of commits 1, 2 and 4 days older than
 # RECORDED, made with today's tools. How many functions of RECORDED's own recording they still fit is counted from the artifacts.
 # The game's files are downloaded on the runner and never leave it.
 name: horizon recording age
@@ -24,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {days: 3, sha: 37feae1bff4f19154be0b42413cc648bba34cc47}
-          - {days: 7, sha: 170c2dc20e7fcf9ac7a733c94aa1cb7c66056cc1}
-          - {days: 14, sha: 044723c8b3456b1dddcbd70c7e152743bd7389bb}
+          - {days: 1, sha: 4c91d1a5ba25d503d7e321b65d27bf473e0d86b7}
+          - {days: 2, sha: cad28e76a32819855314abd05df13c697138eaf8}
+          - {days: 4, sha: 7e45bea8c4b5237755772224cfc7ca9634cc6042}
     name: a recording ${{ matrix.days }} days older
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {repository: horizon-rust/horizon, ref: "${{ matrix.sha }}", path: hz, persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {repository: kwent-theking/horizon, ref: claude/project-thread-0iqi4h, path: tools, sparse-checkout: tools, persist-credentials: false}
+        with: {repository: kwent-theking/horizon, ref: 8833746f2c5a680707e868f4e6aa6c994fc91be1, path: tools, sparse-checkout: tools, persist-credentials: false}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
