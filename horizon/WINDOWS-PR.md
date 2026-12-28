@@ -29,10 +29,10 @@ so "15.4 to 11.9 ms" from run 52164876811 was too good.
 | 10 bots among mobs, ms per tick, machine 1 | 10.6 (8.6 to 11.8) | 8.7 (7.6 to 10.0) | 9.0 (8.2 to 10.8) |
 | the same, machine 2 | 14.4 (12.3 to 17.8) | 12.5 (10.7 to 12.7) | 13.6 (13.2 to 13.8) |
 
-Over four comparisons `/pregen` was 5 to 10% faster with the Windows recording. All 5,929 chunks had the same blocks and biomes.
+Over six comparisons (three runs, two machines each) `/pregen` was 5 to 10% faster with the Windows recording. All 5,929 chunks had the same blocks and biomes.
 The frame rate was not measured (no graphics card).
 
-A Linux recording gives less than half of the gain and no smaller file: record on Windows.
+A Linux recording gives almost nothing at `/pregen`, less than a Windows one among mobs, and no smaller file: record on Windows.
 
 ## Why the code is as it is
 - `server_bench.py` read `/proc` on Windows, so whole runs failed there.
