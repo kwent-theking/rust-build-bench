@@ -1,3 +1,4 @@
+# Run again after the tool learned Python 3.10.
 # Do programs built by Horizon's tuned build pass the checks that a release's programs get, and how long does the
 # server's own build take after it? With stored recordings, on Linux and Windows.
 name: horizon tuned release checks
@@ -27,7 +28,8 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-22.04, name: linux, run: 52157511617, python: python3, exe: "", dir: horizon-linux-x86_64, flags: ""}
-          - {os: windows-latest, name: windows, run: 52164876811, python: python, exe: .exe, dir: horizon-windows-x64, flags: "-C target-feature=+crt-static"}
+          # (Windows: run 52214030841)
+          #- {os: windows-latest, name: windows, run: 52164876811, python: python, exe: .exe, dir: horizon-windows-x64, flags: "-C target-feature=+crt-static"}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 200
@@ -74,7 +76,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then for f in "${files[@]}"; do echo "$f $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"; done; fi
           echo "=== all checks, failed: $failed"; exit $failed
       - name: The server's own build after it
-        if: runner.os == 'Linux' && !cancelled()
+        if: runner.os == 'Linux'
         run: |
           SECONDS=0
           cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
