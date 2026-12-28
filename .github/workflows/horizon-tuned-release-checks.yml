@@ -1,5 +1,6 @@
 # The steps of Horizon's own release workflow that make and check the tuned programs, with the recordings that its
-# tools/ci/recordings.json names, on Linux and Windows.
+# tools/ci/recordings.json names, on Linux and Windows, and that pack the archives. The game's files are downloaded on
+# the `parts` runner and never leave it: only Horizon's own classes and wasm library do.
 name: horizon tuned release checks
 on:
   push:
@@ -8,9 +9,9 @@ on:
 permissions:
   contents: read
 env:
-  SHA: a26a51b2c780ffcef9f43007a3fb2e508ffd7073
+  SHA: 5323ddaa5530102f751d148f11f7046569f420ba
   HORIZON_VERSION: 0.2.99
-  HORIZON_NIGHTLY: 2026-12-28 a26a51b
+  HORIZON_NIGHTLY: 2026-12-28 5323dda
   BIN: target/release
   CARGO_NET_RETRY: 5
   CARGO_TERM_COLOR: never
@@ -19,7 +20,44 @@ defaults:
   run:
     shell: bash
 jobs:
+  # What game-build.yml's jobs `wasm-std` and `exporters` make for the archives.
+  parts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: {GAME: 26.4.1}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: target/scripts, persist-credentials: false}
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ steps.rust.outputs.version }}", components: rust-src, targets: wasm32-unknown-unknown}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - name: The shared wasm library
+        run: |
+          mkdir -p wasm-std
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+      - name: The exporters
+        run: |
+          python3 target/scripts/horizon/windows/fetch.py "$RUNNER_TEMP/mc" "$GAME"
+          cargo build --profile fast --locked -p horizon-prepare
+          target/fast/horizon-prepare --prepare --root . --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/mc/server.jar" --java-home "$JAVA_HOME" --output ".local/horizon-client/$GAME" 2>&1 | tail -3
+          bundle=$(target/fast/horizon-prepare compile-exporters --root "$PWD" | tail -1)
+          mkdir -p exporters
+          cp -R "$bundle/server" "$bundle/client" "$bundle/manifest.json" exporters/
+          stray=$(find exporters ! -type d ! -path exporters/manifest.json \
+            ! \( -type f -name '*.class' \( -path 'exporters/server/dev/horizonlab/parity/*' -o -path 'exporters/client/dev/horizonlab/parity/*' \) \))
+          [ -z "$stray" ] || { echo "not one of Horizon's classes: $stray"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: wasm-std, path: wasm-std/horizon-wasm-std.wasm, retention-days: 3, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: exporters, path: exporters/, retention-days: 3, if-no-files-found: error}
+
   steps:
+    needs: parts
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +94,7 @@ jobs:
         run: |
           SECONDS=0
           bash --noprofile --norc -eo pipefail target/steps/tuned.sh
-          echo "=== tuned build: $SECONDS s"
+          echo "=== tuned step, with its checks: $SECONDS s"
       - if: steps.tuned.outcome != 'success'
         run: echo "=== not tuned"; exit 1
       - name: The release's checks
@@ -66,3 +104,32 @@ jobs:
             echo "=== $step ok"
           done
           ls -l "$BIN" | grep horizon-
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: wasm-std, path: wasm-std}
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: exporters, path: exporters}
+      - name: The players' archive
+        run: |
+          for step in wasm package; do
+            bash --noprofile --norc -eo pipefail "target/steps/$step.sh"
+            echo "=== $step ok"
+          done
+      - name: The Linux server's archive
+        if: runner.os == 'Linux'
+        env:
+          TUNED: ${{ steps.tuned.outcome }}
+        run: |
+          mkdir target/tuned-copies && cp "$BIN/horizon-prepare" "$BIN/horizon-server" target/tuned-copies/
+          df -h . | tail -1
+          SECONDS=0
+          bash --noprofile --norc -eo pipefail target/steps/server.sh
+          echo "=== server archive: $SECONDS s"
+          mkdir target/unpacked && tar xzf dist/horizon-server-linux-x86_64.tar.gz -C target/unpacked
+          folder=target/unpacked/horizon-server-linux-x86_64
+          ls -l "$folder"
+          for binary in horizon-prepare horizon-server; do
+            if cmp -s "$folder/$binary" "target/tuned-copies/$binary"; then echo "=== $binary in the server archive is the tuned one"; exit 1; fi
+          done
+          [[ "$("$folder/horizon-server" --version)" == "horizon-server $HORIZON_VERSION" ]]
+          "$folder/horizon-engine" --help | grep -q -- '--resources'
+          echo "=== server archive unpacks, its programs start and are normal builds"

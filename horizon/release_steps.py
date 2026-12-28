@@ -15,7 +15,8 @@ values = {"runner.os == 'Windows' && 'python' || 'python3'": "python" if system 
           "matrix.target && format('--target {0}', matrix.target) || ''": ""}
 STEPS = {"recording": "The stored recording", "tuned": "The tuned build", "normal": "Build the official game, horizon-ctl",
          "name": "The official game is the game players get", "arch": "Verify Windows executable", "imports": "Only system libraries",
-         "baseline": "Baseline x86-64", "starts": "Every program starts", "server": "The server build"}
+         "baseline": "Baseline x86-64", "starts": "Every program starts", "wasm": "Install the shared wasm",
+         "package": "Package", "server": "The server build"}
 
 
 def value(match):
