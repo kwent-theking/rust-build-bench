@@ -1,0 +1,90 @@
+# Recordings of how Horizon runs, for its tuned Nightlies (docs/tuned-build.md there), made with Horizon's own tools and
+# put in this repository's release `horizon-recordings`. They hold names and counts of Horizon's functions only.
+# The game's files are downloaded on the runner and never leave it.
+name: horizon make recordings
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-make-recordings.yml]
+permissions:
+  contents: read
+env:
+  SHA: 380ca7fd56f43f2b07c1a39011245de1366b4b6a
+  GAME: 26.4.1
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  record:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, os: ubuntu-24.04, python: python3, flags: ""}
+          - {system: windows, os: windows-latest, python: python, flags: "-C target-feature=+crt-static"}
+    name: record on ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    env:
+      PY: ${{ matrix.python }}
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - id: rust
+        run: echo "version=$(cat hz/tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ steps.rust.outputs.version }}", components: llvm-tools}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxfixes-dev libxtst-dev mesa-vulkan-drivers xvfb > /dev/null
+          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+      - name: The game's files
+        run: |
+          "$PY" -m pip install -q psutil || "$PY" -m pip install --break-system-packages -q psutil
+          "$PY" scripts/horizon/windows/fetch.py mc "$GAME"
+          cd hz && mkdir -p .local/horizon-client
+          CARGO_TARGET_DIR=$PWD/../prepare cargo run --profile fast --locked -p horizon-prepare -- --prepare --root . --minecraft-dir ../mc --server-jar ../mc/server.jar --java-home "$JAVA_HOME" --output ".local/horizon-client/$GAME" 2>&1 | tail -3
+          rm -rf ../prepare
+      - name: Record
+        run: |
+          cd hz
+          show=; [ "$RUNNER_OS" = Linux ] && show="xvfb-run -a"
+          SECONDS=0
+          $show "$PY" -c "
+          import sys; sys.path.insert(0, '.')
+          from tools import lab, tuned_build
+          print(tuned_build.record(lab.cargo_target() / 'tuned', tuned_build.profdata()))"
+          echo "=== recorded in $SECONDS s"
+          "$PY" tools/ci/recording.py pack "${{ matrix.system }}" target/tuned/play.profdata
+          cat tools/ci/recordings.json
+          mkdir ../out && cp target/tuned/*.profdata.xz tools/ci/recordings.json ../out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "packed-${{ matrix.system }}", path: out, retention-days: 30, if-no-files-found: error}
+
+  publish:
+    needs: record
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {pattern: "packed-*", path: packed}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view horizon-recordings > /dev/null 2>&1 || gh release create horizon-recordings --prerelease --title "Recordings for Horizon's tuned builds" \
+            --notes "How often each function of Horizon runs, made with its tools/tuned_build.py. Names and counts of Horizon's functions only, nothing of Minecraft's."
+          gh release upload horizon-recordings packed/*/*.xz
+          cat packed/*/recordings.json
