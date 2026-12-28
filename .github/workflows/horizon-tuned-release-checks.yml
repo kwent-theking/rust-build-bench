@@ -1,83 +1,78 @@
-# Run again after the tool learned Python 3.10.
-# Do programs built by Horizon's tuned build pass the checks that a release's programs get, and how long does the
-# server's own build take after it? With stored recordings, on Linux and Windows.
+# The steps of Horizon's own release workflow that make and check the tuned programs, with the recordings that its
+# tools/ci/recordings.json names, on Linux and Windows.
 name: horizon tuned release checks
 on:
   push:
     branches: [claude/project-thread-0iqi4h]
-    paths: [.github/workflows/horizon-tuned-release-checks.yml]
+    paths: [.github/workflows/horizon-tuned-release-checks.yml, horizon/release_steps.py]
 permissions:
   contents: read
-  actions: read
 env:
-  RUST: 1.99.1
+  SHA: 7a3c0b1eb315276f809a769009e4c3945d7db340
   HORIZON_VERSION: 0.2.99
-  HORIZON_NIGHTLY: 2026-12-28 25311cb
-  CARGO_INCREMENTAL: 0
+  HORIZON_NIGHTLY: 2026-12-28 7a3c0b1
+  BIN: target/release
   CARGO_NET_RETRY: 5
   CARGO_TERM_COLOR: never
   HORIZON_TELEMETRY_URL: "off"
-  PYTHONUTF8: 1
 defaults:
   run:
     shell: bash
 jobs:
-  checks:
+  steps:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-22.04, name: linux, run: 52157511617, python: python3, exe: "", dir: horizon-linux-x86_64, flags: ""}
-          # (Windows: run 52214030841)
-          #- {os: windows-latest, name: windows, run: 52164876811, python: python, exe: .exe, dir: horizon-windows-x64, flags: "-C target-feature=+crt-static"}
+          - {name: linux, os: ubuntu-22.04, flags: ""}
+          - {name: windows, os: windows-latest, flags: "-C target-feature=+crt-static"}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
+    timeout-minutes: 150
     env:
       RUSTFLAGS: ${{ matrix.flags }}
-      BIN: target/release
-      EXE: ${{ matrix.exe }}
-      PY: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {repository: kwent-theking/horizon, ref: claude/project-thread-0iqi4h, persist-credentials: false}
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: target/scripts, persist-credentials: false}
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
-      - if: runner.os == 'Linux'
+        with: {toolchain: "${{ steps.rust.outputs.version }}"}
+      - name: Machine
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libasound2-dev libudev-dev cmake libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev > /dev/null
-          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with: {name: "recording-${{ matrix.name }}", path: target/recording, run-id: "${{ matrix.run }}", github-token: "${{ github.token }}"}
-      - name: The tuned build
+          python3 -m pip install -q pyyaml || python -m pip install -q pyyaml
+          (python3 target/scripts/horizon/release_steps.py . "${{ matrix.name }}" target/steps || python target/scripts/horizon/release_steps.py . "${{ matrix.name }}" target/steps)
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends libasound2-dev libudev-dev cmake libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev > /dev/null
+            sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+          fi
+      - id: recording
+        run: bash --noprofile --norc -eo pipefail target/steps/recording.sh
+      - id: tuned
+        if: steps.recording.outputs.usable == 'true'
         run: |
-          git log --format=%H -1
           SECONDS=0
-          "$PY" tools/tuned_build.py --recording target/recording/play.profdata
+          bash --noprofile --norc -eo pipefail target/steps/tuned.sh
           echo "=== tuned build: $SECONDS s"
-          mkdir -p "$BIN"
-          for binary in horizon-official horizon-ctl horizon-prepare horizon-server; do cp -f target/tuned/*/release/"$binary$EXE" "$BIN/"; done
-          cp -f "$BIN/horizon-official$EXE" "$BIN/horizon-client$EXE"
-          ls -l "$BIN"
-      - name: Release checks
+      - if: steps.tuned.outcome != 'success'
+        run: echo "=== not tuned"; exit 1
+      - name: The release's checks
         run: |
-          failed=0
-          files=(); for b in horizon-client horizon-ctl horizon-prepare horizon-server; do files+=("$BIN/$b$EXE"); done
-          if [ "$RUNNER_OS" = Windows ]; then "$PY" tools/check_pe_arch.py x64 "${files[@]}" && echo "=== architecture ok" || failed=1; fi
-          for f in "${files[@]}"; do "$PY" tools/check_imports.py "$f" || failed=1; done; echo "=== imports, failed so far: $failed"
-          "$PY" tools/check_cpu_baseline.py "${files[@]}" && echo "=== CPU baseline ok" || failed=1
-          "$BIN/horizon-client$EXE" --help | grep -q -- '--resources' || failed=1
-          "$BIN/horizon-ctl$EXE" --help > /dev/null || failed=1
-          "$BIN/horizon-prepare$EXE" --help | grep -q -- '--minecraft-dir' || failed=1
-          for b in horizon-prepare horizon-server; do
-            out=$("$BIN/$b$EXE" --version | tr -d '\r'); echo "$out"; [ "$out" = "$b $HORIZON_VERSION" ] || failed=1
+          for step in name $([ "$RUNNER_OS" = Windows ] && echo arch) imports baseline starts; do
+            bash --noprofile --norc -eo pipefail "target/steps/$step.sh"
+            echo "=== $step ok"
           done
-          if [ "$RUNNER_OS" = Linux ]; then for f in "${files[@]}"; do echo "$f $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"; done; fi
-          echo "=== all checks, failed: $failed"; exit $failed
-      - name: The server's own build after it
-        if: runner.os == 'Linux'
+          ls -l "$BIN" | grep horizon-
+      - name: The server's archive
+        if: matrix.name == 'linux'
+        env:
+          TUNED: success
         run: |
+          sha256sum target/release/horizon-{prepare,server} > before
           SECONDS=0
-          cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
-          echo "=== server build after a tuned build: $SECONDS s"
+          bash --noprofile --norc -eo pipefail target/steps/server.sh
+          echo "=== server archive: $SECONDS s"
+          sha256sum -c before && exit 1 || echo "=== its programs are not the tuned ones"
