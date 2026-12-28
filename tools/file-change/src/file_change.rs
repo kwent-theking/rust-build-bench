@@ -81,11 +81,17 @@ fn keeps_change_times(volume: &libc::statfs) -> bool {
 #[cfg(windows)]
 pub fn file_change(file: &File) -> Option<FileChange> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_REMOTE_PROTOCOL_INFO, FileBasicInfo,
-        FileRemoteProtocolInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetVolumeInformationByHandleW,
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileFsDeviceInformation, NtQueryVolumeInformationFile,
     };
+    use windows_sys::Wdk::System::SystemServices::{
+        FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     /// 1 January 1970 as a `FILETIME`, which counts 100 ns since 1601.
     const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
     let handle = file.as_raw_handle();
@@ -109,18 +115,20 @@ pub fn file_change(file: &File) -> Option<FileChange> {
     if named == 0 || !matches!(volume.as_str(), "NTFS" | "ReFS") {
         return None;
     }
-    let mut share = std::mem::MaybeUninit::<FILE_REMOTE_PROTOCOL_INFO>::uninit();
-    // SAFETY: `file` keeps the handle open and `share` is writable for the size
-    // given. It is never read: only a remote file has an answer.
-    let remote = unsafe {
-        GetFileInformationByHandleEx(
+    let mut device = FILE_FS_DEVICE_INFORMATION::default();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: `file` keeps the handle open; both outputs are writable and of
+    // the size given.
+    let told = unsafe {
+        NtQueryVolumeInformationFile(
             handle,
-            FileRemoteProtocolInfo,
-            share.as_mut_ptr().cast(),
-            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
-        ) != 0
+            &mut status,
+            (&raw mut device).cast(),
+            size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,
+            FileFsDeviceInformation,
+        )
     };
-    if remote {
+    if told != 0 || device.Characteristics & FILE_REMOTE_DEVICE != 0 {
         return None;
     }
     let mut times = FILE_BASIC_INFO::default();
