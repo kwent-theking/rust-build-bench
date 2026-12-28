@@ -42,7 +42,7 @@ jobs:
           cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
       - name: The exporters
         run: |
-          python3 target/scripts/horizon/windows/fetch.py "$RUNNER_TEMP/mc" "$GAME"
+          python3 target/scripts/horizon/windows/fetch.py "$RUNNER_TEMP/mc" "$GAME" "$(python3 -c "import json; print(json.load(open('research-lock.json'))['minecraft']['manifest_sha1'])")"
           cargo build --profile fast --locked -p horizon-prepare
           target/fast/horizon-prepare --prepare --root . --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/mc/server.jar" --java-home "$JAVA_HOME" --output ".local/horizon-client/$GAME" 2>&1 | tail -3
           bundle=$(target/fast/horizon-prepare compile-exporters --root "$PWD" | tail -1)

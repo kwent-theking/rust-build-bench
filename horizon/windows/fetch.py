@@ -1,4 +1,5 @@
-# Downloads the player's own copy of the game's files to a folder outside the checkout.
+# Downloads the player's own copy of the game's files to a folder outside the checkout: fetch.py OUT VERSION [SHA1]
+# SHA1: the version file that Horizon pins (research-lock.json, manifest_sha1), as Mojang can publish a newer one.
 import concurrent.futures as cf, hashlib, json, pathlib, sys, urllib.request
 SYSTEM = "windows" if sys.platform == "win32" else "linux"
 out, version = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -16,7 +17,8 @@ def get(url, path=None, sha1=None):
 manifest = json.loads(get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"))
 entry = next(v for v in manifest["versions"] if v["id"] == version)
 folder = out / "versions" / version
-info = json.loads(get(entry["url"], folder / f"{version}.json", entry["sha1"]))
+pinned = sys.argv[3] if len(sys.argv) > 3 else entry["sha1"]
+info = json.loads(get(entry["url"].replace(entry["sha1"], pinned), folder / f"{version}.json", pinned))
 d = info["downloads"]
 jobs = [(d["client"]["url"], folder / f"{version}.jar", d["client"]["sha1"]),
         (d["server"]["url"], out / "server.jar", d["server"]["sha1"]),
