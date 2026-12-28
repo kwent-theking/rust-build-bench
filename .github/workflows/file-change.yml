@@ -26,6 +26,14 @@ jobs:
             Mount-VHD $d.Path -Passthru | Initialize-Disk -PassThru | New-Partition -UseMaximumSize -DriveLetter Q | Format-Volume -FileSystem FAT32
           }
           tools\file-change\target\debug\fc.exe $env:TEMP Q:\
+      - name: Network share (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = (Resolve-Path $env:RUNNER_TEMP).Path
+          $share = '\\localhost\' + $p[0] + '$' + $p.Substring(2)
+          net use Z: ('\\localhost\' + $p[0] + '$')
+          tools\file-change\target\debug\fc.exe $p $share ('Z:' + $p.Substring(2))
       - name: FAT volume (macOS)
         if: runner.os == 'macOS'
         run: |

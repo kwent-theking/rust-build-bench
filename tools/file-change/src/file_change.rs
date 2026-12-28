@@ -76,13 +76,15 @@ fn keeps_change_times(volume: &libc::statfs) -> bool {
 }
 
 /// Of the open file itself, wherever its path leads by now. `None` on a file
-/// system that isn't known to keep a change time of its own (FAT, exFAT).
+/// system that isn't known to keep a change time of its own (FAT, exFAT), and
+/// for a file on a network share, which names itself NTFS whatever serves it.
 #[cfg(windows)]
 pub fn file_change(file: &File) -> Option<FileChange> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_REMOTE_PROTOCOL_INFO, FileBasicInfo,
+        FileRemoteProtocolInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW,
     };
     /// 1 January 1970 as a `FILETIME`, which counts 100 ns since 1601.
     const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
@@ -105,6 +107,20 @@ pub fn file_change(file: &File) -> Option<FileChange> {
     let end = volume.iter().position(|&unit| unit == 0)?;
     let volume = String::from_utf16_lossy(&volume[..end]);
     if named == 0 || !matches!(volume.as_str(), "NTFS" | "ReFS") {
+        return None;
+    }
+    let mut share = std::mem::MaybeUninit::<FILE_REMOTE_PROTOCOL_INFO>::uninit();
+    // SAFETY: `file` keeps the handle open and `share` is writable for the size
+    // given. It is never read: only a remote file has an answer.
+    let remote = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileRemoteProtocolInfo,
+            share.as_mut_ptr().cast(),
+            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        ) != 0
+    };
+    if remote {
         return None;
     }
     let mut times = FILE_BASIC_INFO::default();
