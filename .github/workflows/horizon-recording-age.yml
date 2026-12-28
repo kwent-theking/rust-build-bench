@@ -1,0 +1,68 @@
+# How long a recording for Horizon's tuned build stays good: recordings of commits 3, 7 and 14 days older than
+# RECORDED, made with today's tools. How many functions of RECORDED's own recording they still fit is counted from the artifacts.
+# The game's files are downloaded on the runner and never leave it.
+name: horizon recording age
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-recording-age.yml]
+permissions:
+  contents: read
+env:
+  RUST: 1.99.1
+  GAME: 26.4.1
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+defaults:
+  run:
+    shell: bash
+jobs:
+  record:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {days: 3, sha: 37feae1bff4f19154be0b42413cc648bba34cc47}
+          - {days: 7, sha: 170c2dc20e7fcf9ac7a733c94aa1cb7c66056cc1}
+          - {days: 14, sha: 044723c8b3456b1dddcbd70c7e152743bd7389bb}
+    name: a recording ${{ matrix.days }} days older
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SHA: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ matrix.sha }}", path: hz, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: claude/project-thread-0iqi4h, path: tools, sparse-checkout: tools, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - name: Machine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxfixes-dev libxtst-dev mesa-vulkan-drivers xvfb > /dev/null
+          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+          cp tools/tools/*.py tools/tools/crate_numbers.rs hz/tools/
+          cd hz && cargo fetch --locked
+      - name: The game's files
+        run: |
+          python3 scripts/horizon/windows/fetch.py mc "$GAME"
+          cd hz && mkdir -p .local/horizon-client
+          CARGO_TARGET_DIR=$RUNNER_TEMP/prepare cargo run --profile fast --locked -p horizon-prepare -- --prepare --root "$PWD" --minecraft-dir ../mc --server-jar ../mc/server.jar --java-home "$JAVA_HOME" --output "$PWD/.local/horizon-client/$GAME" 2>&1 | tail -3
+          rm -rf "$RUNNER_TEMP/prepare"
+      - name: Record
+        run: |
+          cd hz
+          xvfb-run -a python3 -c "
+          import sys; sys.path.insert(0, '.')
+          from tools import lab, tuned_build
+          print(tuned_build.record(lab.cargo_target() / 'tuned', tuned_build.profdata()))"
+          mkdir ../out && mv target/tuned/play.profdata ../out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "recording-${{ matrix.days }}-days", path: out, retention-days: 30, if-no-files-found: error}
