@@ -1,0 +1,55 @@
+# How long playing a recording takes on Windows with the scenes as data pack functions and a small picture.
+name: horizon play windows
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-play-windows.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  SHA: 3ae76ef69e2ce3a4e09c8b5255956a012831c9ce
+  RUST: 1.99.1
+  GAME: 26.4.1
+  BUILDS: 52157511617 # counting programs, and the Linux recording
+  WINDOWS: 52164876811 # the Windows recording
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        options: ["", "--width 1280 --height 720"]
+    name: play on Windows ${{ matrix.options }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      OPTIONS: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: windows-count, path: programs, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - name: Play
+        run: |
+          python -m pip install -q psutil
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          LLVM_PROFILE_FILE=ignored.profraw programs/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -3
+          python scripts/horizon/windows/play_times.py hz programs out $OPTIONS 2>&1 | grep -v '^Horizon'
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "played ${{ matrix.options }}", path: out/play.profdata, retention-days: 7}
