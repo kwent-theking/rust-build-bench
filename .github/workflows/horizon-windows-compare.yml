@@ -1,0 +1,53 @@
+# The programs that Horizon's own tools/tuned_build.py made on Windows (run 52178525315) against the normal release build,
+# and against a build with a translated Linux recording. server_bench.py has the fix of horizon/windows-pr.patch, without
+# which most mob rounds of the earlier comparisons failed.
+name: horizon windows compare
+on:
+  push:
+    branches: [claude/project-thread-n32tni]
+    paths: [.github/workflows/horizon-windows-compare.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  SHA: 5bec7ec909a6b0be970a07f69246025a5d21acda
+  GAME: 26.4.1
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    name: compare on machine ${{ matrix.machine }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: horizon-rust/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - run: git -C hz apply --ignore-whitespace ../scripts/horizon/tuned-windows.patch && git -C hz diff --stat
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 25}
+      - uses: actions/download-artifact@v5
+        with: {name: windows-normal, path: builds/normal, run-id: 52157511617, github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v5
+        with: {name: tool-programs, path: builds/tool, run-id: 52178525315, github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v5
+        with: {name: windows-tuned-linux, path: builds/linux, run-id: 52174618857, github-token: "${{ github.token }}"}
+      - name: Game files, only on this machine
+        run: |
+          python -m pip install -q psutil numpy
+          python scripts/horizon/windows/fetch.py mc "$GAME"
+          mkdir -p hz/.local/horizon-client
+          builds/normal/horizon-prepare --prepare --root hz --minecraft-dir mc --server-jar mc/server.jar --java-home "$JAVA_HOME" --output "hz/.local/horizon-client/$GAME" 2>&1 | tail -8
+          for name in tool linux; do cp builds/normal/horizon-bots.exe "builds/$name/"; done
+          ls -l builds/*
+          powershell -Command "(Get-CimInstance Win32_Processor).Name"
+      - name: Compare
+        run: python scripts/horizon/windows/bench.py hz 5 bench normal=builds/normal tool=builds/tool linux=builds/linux
