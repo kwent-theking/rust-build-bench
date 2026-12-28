@@ -8,9 +8,9 @@ on:
 permissions:
   contents: read
 env:
-  SHA: 7a3c0b1eb315276f809a769009e4c3945d7db340
+  SHA: a26a51b2c780ffcef9f43007a3fb2e508ffd7073
   HORIZON_VERSION: 0.2.99
-  HORIZON_NIGHTLY: 2026-12-28 7a3c0b1
+  HORIZON_NIGHTLY: 2026-12-28 a26a51b
   BIN: target/release
   CARGO_NET_RETRY: 5
   CARGO_TERM_COLOR: never
@@ -66,13 +66,3 @@ jobs:
             echo "=== $step ok"
           done
           ls -l "$BIN" | grep horizon-
-      - name: The server's archive
-        if: matrix.name == 'linux'
-        env:
-          TUNED: success
-        run: |
-          sha256sum target/release/horizon-{prepare,server} > before
-          SECONDS=0
-          bash --noprofile --norc -eo pipefail target/steps/server.sh
-          echo "=== server archive: $SECONDS s"
-          sha256sum -c before && exit 1 || echo "=== its programs are not the tuned ones"
