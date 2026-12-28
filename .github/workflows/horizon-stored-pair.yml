@@ -1,0 +1,67 @@
+# A normal build of Horizon and a tuned one with a stored recording, one after the other on the same machine.
+name: horizon stored recording pair
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-stored-pair.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  SHA: d4b907bf7292e3006cdbddfd5187d54b4b7e7fa2
+  RECORDED: 5bec7ec909a6b0be970a07f69246025a5d21acda
+  RUST: 1.99.1
+  GAME: 26.4.1
+  BUILDS: 52157511617 # counting programs, and the Linux recording
+  WINDOWS: 52164876811 # the Windows recording
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        order: [normal stored, stored normal]
+    name: ${{ matrix.order }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      ORDER: ${{ matrix.order }}
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: "${{ env.SHA }}", path: hz, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - name: Machine
+        run: |
+          python -m pip install -q psutil || pip install --break-system-packages -q psutil
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxfixes-dev libxtst-dev > /dev/null
+            sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+          fi
+          cd hz && cargo fetch --locked
+      - if: matrix.os == 'ubuntu-24.04'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: recording-linux, path: recording, run-id: "${{ env.BUILDS }}", github-token: "${{ github.token }}"}
+      - if: matrix.os == 'windows-latest'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: recording-windows, path: recording, run-id: "${{ env.WINDOWS }}", github-token: "${{ github.token }}"}
+      - name: Build
+        run: |
+          python -c "import platform, psutil; print(platform.processor(), psutil.cpu_count(), psutil.cpu_freq())"
+          for how in $ORDER; do
+            python scripts/horizon/windows/whole.py hz $how out-$how > $how.log 2>&1 || { tail -50 $how.log; exit 1; }
+            grep -E '^===|MB$|without counts' $how.log
+            rm -rf hz/target
+          done
