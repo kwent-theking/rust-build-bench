@@ -1,0 +1,81 @@
+# Do programs built by Horizon's tuned build pass the checks that a release's programs get, and how long does the
+# server's own build take after it? With stored recordings, on Linux and Windows.
+name: horizon tuned release checks
+on:
+  push:
+    branches: [claude/project-thread-0iqi4h]
+    paths: [.github/workflows/horizon-tuned-release-checks.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST: 1.99.1
+  HORIZON_VERSION: 0.2.99
+  HORIZON_NIGHTLY: 2026-12-28 25311cb
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  CARGO_TERM_COLOR: never
+  HORIZON_TELEMETRY_URL: "off"
+  PYTHONUTF8: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, name: linux, run: 52157511617, python: python3, exe: "", dir: horizon-linux-x86_64, flags: ""}
+          - {os: windows-latest, name: windows, run: 52164876811, python: python, exe: .exe, dir: horizon-windows-x64, flags: "-C target-feature=+crt-static"}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      BIN: target/release
+      EXE: ${{ matrix.exe }}
+      PY: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: kwent-theking/horizon, ref: claude/project-thread-0iqi4h, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: "${{ env.RUST }}", components: llvm-tools}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libasound2-dev libudev-dev cmake libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev > /dev/null
+          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap > /dev/null && sudo swapon /mnt/extra.swap
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: "recording-${{ matrix.name }}", path: target/recording, run-id: "${{ matrix.run }}", github-token: "${{ github.token }}"}
+      - name: The tuned build
+        run: |
+          git log --format=%H -1
+          SECONDS=0
+          "$PY" tools/tuned_build.py --recording target/recording/play.profdata
+          echo "=== tuned build: $SECONDS s"
+          mkdir -p "$BIN"
+          for binary in horizon-official horizon-ctl horizon-prepare horizon-server; do cp -f target/tuned/*/release/"$binary$EXE" "$BIN/"; done
+          cp -f "$BIN/horizon-official$EXE" "$BIN/horizon-client$EXE"
+          ls -l "$BIN"
+      - name: Release checks
+        run: |
+          failed=0
+          files=(); for b in horizon-client horizon-ctl horizon-prepare horizon-server; do files+=("$BIN/$b$EXE"); done
+          if [ "$RUNNER_OS" = Windows ]; then "$PY" tools/check_pe_arch.py x64 "${files[@]}" && echo "=== architecture ok" || failed=1; fi
+          for f in "${files[@]}"; do "$PY" tools/check_imports.py "$f" || failed=1; done; echo "=== imports, failed so far: $failed"
+          "$PY" tools/check_cpu_baseline.py "${files[@]}" && echo "=== CPU baseline ok" || failed=1
+          "$BIN/horizon-client$EXE" --help | grep -q -- '--resources' || failed=1
+          "$BIN/horizon-ctl$EXE" --help > /dev/null || failed=1
+          "$BIN/horizon-prepare$EXE" --help | grep -q -- '--minecraft-dir' || failed=1
+          for b in horizon-prepare horizon-server; do
+            out=$("$BIN/$b$EXE" --version | tr -d '\r'); echo "$out"; [ "$out" = "$b $HORIZON_VERSION" ] || failed=1
+          done
+          if [ "$RUNNER_OS" = Linux ]; then for f in "${files[@]}"; do echo "$f $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"; done; fi
+          echo "=== all checks, failed: $failed"; exit $failed
+      - name: The server's own build after it
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          SECONDS=0
+          cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
+          echo "=== server build after a tuned build: $SECONDS s"
